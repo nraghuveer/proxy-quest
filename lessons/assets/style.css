@@ -3,7 +3,7 @@
    Warm, calm, editorial. Offline only: no web fonts, no CDN.
 
    Contents
-    1. Tokens (light + dark via prefers-color-scheme)
+    1. Tokens (light + dark: OS preference, overridable by the theme toggle)
     2. Base / typography
     3. Top bar + breadcrumb
     4. Layout + sidebar (stage list)
@@ -78,8 +78,50 @@
   --term-prompt: #E8896A;
 }
 
+/* Dark tokens. Applied when the reader picks dark with the toggle
+   (html[data-theme="dark"]), or when the OS is dark and they haven't
+   forced light. Keep the two copies in sync. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #1F1E1D;
+  --panel: #262624;
+  --panel-strong: #302F2C;
+  --text: #FAF9F5;
+  --text-2: #C9C7BD;
+  --text-3: #9A988F;
+  --accent: #D97757;
+  --accent-strong: #E8896A;
+  --border: #35342F;
+  --border-strong: #4A4944;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 6px 20px rgba(0, 0, 0, 0.25);
+
+  --note-bg: #1F2A35;
+  --note-border: #3B5268;
+  --note-ink: #A9C6E0;
+  --warn-bg: #33241D;
+  --warn-border: #7A4A35;
+  --warn-ink: #F0B898;
+  --insight-bg: #1F2D1D;
+  --insight-border: #3F5C36;
+  --insight-ink: #B5D6A4;
+
+  --code-bg: #181715;
+  --code-header: #262624;
+  --tok-comment: #8A877C;
+  --tok-string: #A7CFA0;
+  --tok-number: #E2B86B;
+  --tok-keyword: #EE9C82;
+  --tok-builtin: #8EC3E0;
+  --tok-type: #C7AEF0;
+  --tok-function: #A9D0E6;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --bg: #1F1E1D;
     --panel: #262624;
     --panel-strong: #302F2C;
@@ -338,6 +380,40 @@ svg {
 
 .breadcrumb [aria-current] {
   color: var(--text);
+}
+
+/* Theme toggle (button injected by lesson.js) */
+.theme-toggle {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--panel);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.theme-toggle:hover {
+  color: var(--accent-strong);
+  border-color: var(--border-strong);
+  background: var(--panel-strong);
+}
+
+.theme-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.theme-toggle svg {
+  width: 18px;
+  height: 18px;
 }
 
 /* 4. Layout + sidebar ------------------------------------------------------- */
