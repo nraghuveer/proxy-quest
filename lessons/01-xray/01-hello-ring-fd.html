@@ -1,0 +1,759 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Stage 01 · Hello, ring fd — Proxy Quest</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/lesson.js" defer></script>
+</head>
+<body data-stage="01-xray/01">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="../index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="../index.html#project-01-xray">Project 1 · X-Ray</a></li>
+          <li aria-current="page">Stage 01</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Course stages">
+      <nav aria-label="Project 1 stages">
+        <p class="sidebar__title">Project 1 · X-Ray</p>
+        <ol class="stage-list">
+          <li class="stage-item" data-stage="01-xray/00"><a href="00-zig-catchup.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">00</span><span class="stage-name">Zig 0.16 catch-up</span></a></li>
+          <li class="stage-item is-current" data-stage="01-xray/01"><a href="01-hello-ring-fd.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">01</span><span class="stage-name">Hello, ring fd</span></a></li>
+          <li class="stage-item" data-stage="01-xray/02"><a href="02-mapping-the-rings.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">02</span><span class="stage-name">Mapping the rings</span></a></li>
+          <li class="stage-item" data-stage="01-xray/03"><a href="03-first-light-nop.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">03</span><span class="stage-name">First light: NOP</span></a></li>
+          <li class="stage-item" data-stage="01-xray/04"><a href="04-batching-and-pressure.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">04</span><span class="stage-name">Batching &amp; pressure</span></a></li>
+          <li class="stage-item" data-stage="01-xray/05"><a href="05-real-io-files-nvme.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">05</span><span class="stage-name">Real I/O: files &amp; NVMe</span></a></li>
+          <li class="stage-item" data-stage="01-xray/06"><a href="06-echo-on-the-ring.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">06</span><span class="stage-name">Echo on the ring</span></a></li>
+          <li class="stage-item" data-stage="01-xray/07"><a href="07-first-reverse-proxy.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">07</span><span class="stage-name">The first reverse proxy</span></a></li>
+          <li class="stage-item" data-stage="01-xray/08"><a href="08-xray-vision.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">08</span><span class="stage-name">X-Ray vision</span></a></li>
+        </ol>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">Stage 01</p>
+          <h1>Hello, ring fd</h1>
+          <p class="lead">This is where the course drops below the standard library. No <code>std.os.linux.IoUring</code>, no liburing, and no libc doing the errno bookkeeping for you. You'll make the <code>io_uring_setup</code> system call yourself, decode its return value by hand, and read what the kernel wrote back about the ring it just built.</p>
+          <p class="lesson-meta"><span>Project 1 · X-Ray</span><span class="meta-time">~45–60 min</span></p>
+          <ul class="chips">
+            <li class="chip">raw syscalls (-errno in usize)</li>
+            <li class="chip">io_uring_setup(2)</li>
+            <li class="chip">io_uring_params</li>
+            <li class="chip">IORING_FEAT_* flags</li>
+            <li class="chip">power-of-two rings</li>
+            <li class="chip">cq_entries = 2 × sq_entries</li>
+          </ul>
+        </header>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+        <section class="section section--concept" id="concept">
+          <h2>Concept</h2>
+          <p>By the end of the stage you'll have a file descriptor that <em>is</em> an io_uring instance, and a one-command way to ask any Linux kernel what its io_uring can do:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- params 8</span></span>
+<span class="term-line">io_uring: sq_entries=8 cq_entries=16 flags=0x0</span>
+<span class="term-line">features: SINGLE_MMAP NODROP SUBMIT_STABLE RW_CUR_POS CUR_PERSONALITY FAST_POLL POLL_32BITS SQPOLL_NONFIXED EXT_ARG NATIVE_WORKERS RSRC_TAGS CQE_SKIP LINKED_FILE REG_REG_RING</span>
+<span class="term-line">sq_off: head=0 tail=64 ring_mask=256 ring_entries=264 flags=276 dropped=272 array=576</span>
+<span class="term-line">cq_off: head=128 tail=192 ring_mask=260 ring_entries=268 overflow=284 cqes=320</span></code></pre>
+          </div>
+
+          <p>Every number in that output means something, and by the end of Stage 02 you'll be able to say what each one is for.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Zig primer</p>
+            <p><a href="../primers/p2-errors.html">Deep dive: Errors in depth, error sets, errdefer, and mapping -errno to Zig errors</a></p>
+          </aside>
+
+          <h3>The whole API is three syscalls (and some shared memory)</h3>
+          <p>io_uring has a famously small syscall surface:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>syscall</th><th>what it does</th><th>where we use it</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>io_uring_setup(entries, *params)</code></td><td>create a ring, return its fd, describe its layout</td><td><strong>this stage</strong></td></tr>
+                <tr><td><code>io_uring_enter(fd, to_submit, min_complete, flags, sig)</code></td><td>"I published work, go look", and/or "wait until N completions are ready"</td><td>wrapped this stage, used from Stage 03</td></tr>
+                <tr><td><code>io_uring_register(fd, opcode, arg, nr)</code></td><td>register buffers, files, eventfds...</td><td>Project 4</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>Everything else (submitting work, collecting results) happens through <strong>memory shared between your process and the kernel</strong>. <code>io_uring_setup</code> allocates that memory inside the kernel and hands you an fd. Stage 02 <code>mmap</code>s it. This stage is about getting the fd and learning the shape of what's behind it.</p>
+
+          <pre class="diagram">  your process                                 kernel
+ ┌────────────────────────────┐         ┌──────────────────────────────────┐
+ │                            │ setup   │ struct io_ring_ctx               │
+ │  var p: io_uring_params ───┼────────►│   ├─ rings  ──► struct io_rings  │
+ │                            │◄────────┼─  │            (SQ + CQ ring)    │
+ │  fd = 3                    │ fd, p   │   ├─ sq_sqes ─► SQE array        │
+ │                            │         │   └─ ...                         │
+ │  (Stage 02: mmap(fd, ...)) │         │ anon inode file "[io_uring]"     │
+ └────────────────────────────┘         └──────────────────────────────────┘</pre>
+
+          <h3>The raw syscall convention: -errno hiding in a usize</h3>
+          <p>When you call <code>read(2)</code> through libc, you get <code>-1</code> back and the real error goes into the thread-local <code>errno</code>. That's a <strong>libc</strong> convention. The kernel itself does something simpler: it returns one machine word (in <code>x0</code> on arm64, <code>rax</code> on x86_64). On success that word is the result: an fd, a byte count, an address. On failure it's the <strong>negated errno</strong>, <code>-EINVAL</code> = <code>-22</code>.</p>
+          <p><code>std.os.linux</code> hands you that word untouched, as a <code>usize</code>. So <code>-22</code> arrives as <code>0xFFFF_FFFF_FFFF_FFEA</code>. You have to decide whether a given <code>usize</code> is a result or an error, and the rule is <strong>not</strong> "the top bit is set". The kernel only ever returns errnos in the range 1..4095 (<code>MAX_ERRNO</code> in <code>include/linux/err.h</code>), so the errors live in the last 4095 values of the word:</p>
+
+          <pre class="diagram"> usize value space (64-bit)
+
+ 0x0000_0000_0000_0000                           0xFFFF_FFFF_FFFF_F000  0xFFFF_FFFF_FFFF_FFFF
+ │◄──────────────────────── success results ──────────────────────────►│◄── -4095 .. -1 ──►│
+ │  fds, byte counts, ...      ... 0x8000_0000_0000_0000 ...  (-4096)  │   errors (errno)  │
+ └─────────────────────────────────────────────────────────────────────┴───────────────────┘
+                                   ▲                              ▲
+                     "negative" as isize, still a result   still a result</pre>
+
+          <p>Why so fussy? Because some syscalls legitimately return huge values. <code>mmap</code> returns an address, and on 32-bit systems user addresses above <code>0x8000_0000</code> are routine. A "negative means error" check would declare a perfectly good mapping a failure. The top page of the address space is never handed out, which is what makes <code>-4095..-1</code> unambiguous. musl's <code>__syscall_ret</code> does exactly this check (<code>r &gt; -4096UL</code>), and so does Zig's own <code>std.os.linux.errno(r)</code>:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/std/os/linux.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/std/os/linux.zig (Zig 0.16)
+pub fn errno(r: usize) E {
+    const signed_r: isize = @bitCast(r);
+    const int = if (signed_r &gt; -4096 and signed_r &lt; 0) -signed_r else 0;
+    return @enumFromInt(int);
+}</code></pre>
+          </figure>
+
+          <p>You'll write your own version (<code>sys.errnoOf</code>) so you own the convention, because in Stage 03 you'll meet it again in a new place: <code>cqe.res</code>, where every io_uring operation reports its result the same way, just squeezed into an <code>i32</code>.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p><code>linux.E</code> is a non-exhaustive <code>enum(u16)</code> (it ends with <code>_</code>). That means <code>@enumFromInt(n)</code> is safe for <em>any</em> errno value, and a <code>switch</code> over it needs an <code>else</code> arm. That <code>else</code> is exactly where <code>error.Unexpected</code> comes from.</p>
+          </aside>
+
+          <h3><code>io_uring_params</code>: one struct, two directions</h3>
+          <p><code>io_uring_setup</code> takes a pointer to a 120-byte <code>extern struct</code>. Some fields are inputs you set, most are outputs the kernel fills in, and a few are both:</p>
+
+          <pre class="diagram"> linux.io_uring_params  (120 bytes, extern struct)
+
+ off  field            dir     meaning
+ ───  ───────────────  ──────  ───────────────────────────────────────────────
+   0  sq_entries       out     SQ size the kernel actually chose
+   4  cq_entries       in/out  in: wanted CQ size (only with IORING_SETUP_CQSIZE)
+                               out: CQ size the kernel chose
+   8  flags            in      IORING_SETUP_* bits (CQSIZE, CLAMP, SQPOLL, ...)
+  12  sq_thread_cpu    in      SQPOLL only (Project 5)
+  16  sq_thread_idle   in      SQPOLL only
+  20  features         out     IORING_FEAT_* bits: what this kernel supports
+  24  wq_fd            in      IORING_SETUP_ATTACH_WQ only
+  28  resv[3]          in      MUST be zero (else EINVAL)
+  40  sq_off           out     io_sqring_offsets: where SQ fields live in the mmap
+  80  cq_off           out     io_cqring_offsets: where CQ fields live in the mmap
+ 120  ─ end ─</pre>
+
+          <p>The kernel copies the whole struct in, validates it, fills in the outputs and copies the whole struct back out. Two consequences:</p>
+          <ol>
+            <li><strong>The caller must zero it first.</strong> The kernel rejects non-zero <code>resv</code> words and unknown <code>flags</code> bits with <code>EINVAL</code>. A <code>var p: Params = undefined;</code> is a bug that only bites in some builds.</li>
+            <li><strong><code>setup</code> must not zero it.</strong> If your wrapper "helpfully" does <code>params.* = std.mem.zeroes(...)</code>, you erase the caller's <code>flags</code> and <code>cq_entries</code>. Your wrapper is a pipe, not a policy.</li>
+          </ol>
+
+          <p><code>sq_off</code> and <code>cq_off</code> are the treasure map for Stage 02. Look at the <code>params</code> output again: <code>sq_off.head=0</code>, <code>sq_off.tail=64</code>, <code>cq_off.head=128</code>, <code>cq_off.tail=192</code>. Those are byte offsets into a region you'll <code>mmap</code>. Each counter sits on its own 64-byte cache line. Hold that thought.</p>
+
+          <h3>What the kernel does with your request</h3>
+          <p>Here's the sizing logic from <code>io_uring_create()</code> in <code>io_uring/io_uring.c</code>, paraphrased for v6.5 (recent kernels moved it into a helper, <code>io_uring_fill_params()</code>, with the same rules):</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">io_uring/io_uring.c</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-c">// io_uring/io_uring.c: io_uring_create(), paraphrased (v6.5)
+if (!entries)
+        return -EINVAL;
+if (entries &gt; IORING_MAX_ENTRIES) {               /* 32768 */
+        if (!(p-&gt;flags &amp; IORING_SETUP_CLAMP))
+                return -EINVAL;
+        entries = IORING_MAX_ENTRIES;
+}
+p-&gt;sq_entries = roundup_pow_of_two(entries);
+if (p-&gt;flags &amp; IORING_SETUP_CQSIZE) {
+        if (!p-&gt;cq_entries)
+                return -EINVAL;
+        if (p-&gt;cq_entries &gt; IORING_MAX_CQ_ENTRIES) { /* 2 * 32768 */
+                if (!(p-&gt;flags &amp; IORING_SETUP_CLAMP))
+                        return -EINVAL;
+                p-&gt;cq_entries = IORING_MAX_CQ_ENTRIES;
+        }
+        p-&gt;cq_entries = roundup_pow_of_two(p-&gt;cq_entries);
+        if (p-&gt;cq_entries &lt; p-&gt;sq_entries)
+                return -EINVAL;
+} else {
+        p-&gt;cq_entries = 2 * p-&gt;sq_entries;
+}</code></pre>
+          </figure>
+
+          <p>So <code>entries</code> is a <em>request</em>, not an order:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>you ask for</th><th>flags</th><th>you get (sq / cq)</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>0</td><td></td><td><code>EINVAL</code></td></tr>
+                <tr><td>1</td><td></td><td>1 / 2</td></tr>
+                <tr><td>5</td><td></td><td>8 / 16</td></tr>
+                <tr><td>100</td><td></td><td>128 / 256</td></tr>
+                <tr><td>4096</td><td></td><td>4096 / 8192</td></tr>
+                <tr><td>32768</td><td></td><td>32768 / 65536</td></tr>
+                <tr><td>32769</td><td></td><td><code>EINVAL</code></td></tr>
+                <tr><td>32769</td><td><code>CLAMP</code></td><td>32768 / 65536</td></tr>
+                <tr><td>4, cq 64</td><td><code>CQSIZE</code></td><td>4 / 64</td></tr>
+                <tr><td>4, cq 2</td><td><code>CQSIZE</code></td><td><code>EINVAL</code> (CQ smaller than SQ)</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>That's why the tests read <code>p.sq_entries</code> back instead of trusting the number they passed in, and why your code from Stage 02 onward always uses the kernel's numbers.</p>
+
+          <h4>Why powers of two?</h4>
+          <p>A ring index is a counter that only ever goes up. You turn it into a slot with <code>counter &amp; mask</code>, where <code>mask = entries - 1</code>. That's one AND instead of a division, and it works across the 2^32 wrap only because 2^32 is a multiple of <code>entries</code>. Here's an 8-slot ring whose consumer is at counter 10 and producer at counter 14:</p>
+
+          <div class="memory-strip" role="img" aria-label="Eight ring slots; slots 2 to 5 hold work, head at slot 2, tail at slot 6">
+            <p class="memory-strip__label">ring · 8 slots</p>
+            <ol class="memory-strip__cells">
+              <li class="cell"><span class="cell__index">0</span><span class="cell__value">·</span></li>
+              <li class="cell"><span class="cell__index">1</span><span class="cell__value">·</span></li>
+              <li class="cell is-used"><span class="cell__index">2</span><span class="cell__value">work</span><span class="cell__mark cell__mark--head">head</span></li>
+              <li class="cell is-used"><span class="cell__index">3</span><span class="cell__value">work</span></li>
+              <li class="cell is-used"><span class="cell__index">4</span><span class="cell__value">work</span></li>
+              <li class="cell is-used"><span class="cell__index">5</span><span class="cell__value">work</span></li>
+              <li class="cell"><span class="cell__index">6</span><span class="cell__value">·</span><span class="cell__mark">tail</span></li>
+              <li class="cell"><span class="cell__index">7</span><span class="cell__value">·</span></li>
+            </ol>
+            <div class="memory-strip__legend"><span><i class="swatch swatch--used"></i> holds work</span><span><i class="swatch"></i> free</span></div>
+          </div>
+
+          <p><code>head = 10 &amp; 7 = 2</code>, <code>tail = 14 &amp; 7 = 6</code>, so slots 2..5 hold work (<code>14 - 10 = 4</code> entries). The counters are never stored masked. Stage 03 builds all of that, but the rounding you see in this stage is what makes it possible.</p>
+
+          <h4>Why is the CQ twice the SQ?</h4>
+          <p>An SQ slot is only busy for a moment: the kernel copies the SQE out during <code>io_uring_enter</code>, and the slot is free again <em>before the I/O even starts</em>. A CQ slot stays busy until <strong>you</strong> reap it. So you can easily have more operations in flight than SQ slots. Submit 8, submit 8 more, and now 16 completions may land before you look. A 2x CQ gives that slack by default. Multishot operations (Project 3), where one SQE produces many CQEs, are the reason <code>IORING_SETUP_CQSIZE</code> exists at all. If the CQ does fill up, a kernel with <code>IORING_FEAT_NODROP</code> parks the extra completions on an overflow list instead of dropping them. That's Stage 04.</p>
+
+          <h3>Feature flags: the kernel's résumé</h3>
+          <p><code>params.features</code> is how the kernel tells you what it can do. Every bit appeared in a specific release, and real software checks them instead of parsing <code>uname -r</code>:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>bit</th><th>flag</th><th>since</th><th>what it buys you</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>0</td><td><code>SINGLE_MMAP</code></td><td>5.4</td><td>SQ and CQ rings share one mapping (Stage 02)</td></tr>
+                <tr><td>1</td><td><code>NODROP</code></td><td>5.5</td><td>CQEs are never silently lost on CQ overflow (Stage 04)</td></tr>
+                <tr><td>2</td><td><code>SUBMIT_STABLE</code></td><td>5.5</td><td>SQE data is consumed at submit time, so you may reuse it</td></tr>
+                <tr><td>3</td><td><code>RW_CUR_POS</code></td><td>5.6</td><td><code>off = -1</code> means "use the file position"</td></tr>
+                <tr><td>4</td><td><code>CUR_PERSONALITY</code></td><td>5.6</td><td>requests run with the submitter's credentials</td></tr>
+                <tr><td>5</td><td><code>FAST_POLL</code></td><td>5.7</td><td>sockets that aren't ready use internal poll, not a thread (Stage 06)</td></tr>
+                <tr><td>6</td><td><code>POLL_32BITS</code></td><td>5.9</td><td>full 32-bit poll masks</td></tr>
+                <tr><td>7</td><td><code>SQPOLL_NONFIXED</code></td><td>5.11</td><td>SQPOLL works without registered files</td></tr>
+                <tr><td>8</td><td><code>EXT_ARG</code></td><td>5.11</td><td><code>io_uring_enter</code> can take a timeout argument</td></tr>
+                <tr><td>9</td><td><code>NATIVE_WORKERS</code></td><td>5.12</td><td>async workers are real threads of your process</td></tr>
+                <tr><td>10</td><td><code>RSRC_TAGS</code></td><td>5.13</td><td>tagged resource registration</td></tr>
+                <tr><td>11</td><td><code>CQE_SKIP</code></td><td>5.17</td><td><code>IOSQE_CQE_SKIP_SUCCESS</code></td></tr>
+                <tr><td>12</td><td><code>LINKED_FILE</code></td><td>5.17</td><td>linked requests resolve files lazily</td></tr>
+                <tr><td>13</td><td><code>REG_REG_RING</code></td><td>6.3</td><td>you can register the ring fd itself</td></tr>
+                <tr><td>14</td><td><code>RECVSEND_BUNDLE</code></td><td>6.10</td><td>bundled multi-buffer recv/send</td></tr>
+                <tr><td>15</td><td><code>MIN_TIMEOUT</code></td><td>6.12</td><td>minimum wait timeouts</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p><code>ring.feature_names</code> (pre-supplied) is this table in code. Zig 0.16's <code>std.os.linux</code> stops at <code>IORING_FEAT_LINKED_FILE</code>, which is why the last three rows use raw <code>1 &lt;&lt; n</code> literals.</p>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><strong>Under the hood: <code>features</code> is a constant.</strong> Your request doesn't negotiate these bits. Near the end of <code>io_uring_create()</code> the kernel ORs a fixed list, <code>p-&gt;features = IORING_FEAT_SINGLE_MMAP | IORING_FEAT_NODROP | ...</code>, and copies it out. The value says which kernel you're on, not what you asked for. On Docker Desktop's LinuxKit 6.5.11 kernel that's <code>0x3fff</code> (bits 0..13). Then the kernel fills <code>sq_off</code> and <code>cq_off</code> with plain <code>offsetof(struct io_rings, ...)</code> values, creates an anonymous-inode file called <code>[io_uring]</code> (that's why <code>/proc/self/fd/N</code> shows <code>anon_inode:[io_uring]</code>), and installs it as your fd with <code>O_CLOEXEC</code>. The ring isn't a device or a path. It's a kernel object with an fd for a handle, like an <code>epoll</code> instance.</p>
+          </aside>
+
+          <h3><code>io_uring_enter</code>, briefly</h3>
+          <p>You'll also wrap the second syscall now, though it won't do real work until Stage 03:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/std/os/linux.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/std/os/linux.zig (Zig 0.16)
+pub fn io_uring_enter(fd: i32, to_submit: u32, min_complete: u32, flags: u32, sig: ?*sigset_t) usize</code></pre>
+          </figure>
+
+          <p>It returns the number of SQEs the kernel consumed. With <code>to_submit = 0</code>, <code>min_complete = 0</code> and no flags there's nothing to do, so it returns 0 straight away, which makes it a fine smoke test. On a bad fd it fails with <code>EBADF</code>, which shows your error mapping works on a second syscall too. We always pass <code>sig = null</code> (no temporary signal mask).</p>
+        </section>
+
+        <section class="section section--goal" id="goal">
+          <h2>Goal</h2>
+          <p class="lead">Implement the syscall layer and the first piece of <code>ring.zig</code>:</p>
+          <ul>
+            <li><code>sys.errnoOf</code> and <code>sys.unwrap</code>: the raw return-value convention, done right at the <code>-4096</code> boundary.</li>
+            <li><code>sys.setup</code> and <code>sys.enter</code>: thin wrappers over <code>linux.io_uring_setup</code> and <code>linux.io_uring_enter</code>.</li>
+            <li><code>ring.writeParams</code>: a byte-exact, human-readable summary of an <code>io_uring_params</code>.</li>
+          </ul>
+          <p>When you're done, <code>./quest test 01</code> shows 12 green checks (plus stage 00's 9), and <code>./quest run -- params</code> prints what your kernel's io_uring looks like.</p>
+        </section>
+
+        <section class="section section--task" id="your-task">
+          <h2>Your task</h2>
+          <p>Implement these in order. Each one starts as a <code>@panic("TODO(stage 01): ...")</code>. Replace the whole body, including the <code>_ = x;</code> discards.</p>
+
+          <h3>1. <code>errnoOf</code>: <code>projects/01-xray/src/sys.zig</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/sys.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/sys.zig
+pub fn errnoOf(rc: usize) u16</code></pre>
+          </figure>
+
+          <p>Return the positive errno if <code>rc</code> encodes one, otherwise 0.</p>
+          <ul>
+            <li>Reinterpret <code>rc</code> as <code>isize</code>. Values in <strong>-4095..-1</strong> give <code>1..4095</code>.</li>
+            <li>Everything else gives 0, including <code>-4096</code> and <code>0x8000_0000_0000_0000</code>.</li>
+          </ul>
+          <p>Tests: <em>errnoOf: success values decode to 0</em> (0, 3, 4096, -4096, 0x8000…0) and <em>errnoOf: -errno values decode to the errno</em> (-1 → 1, -22 → 22, -4095 → 4095).</p>
+
+          <h3>2. <code>unwrap</code>: <code>src/sys.zig</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/sys.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/sys.zig
+pub fn unwrap(rc: usize) Error!usize</code></pre>
+          </figure>
+
+          <p>Return <code>rc</code> unchanged on success. Otherwise map the errno to <code>sys.Error</code>:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>errno</th><th>error</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>EINVAL</code></td><td><code>error.InvalidArgument</code></td></tr>
+                <tr><td><code>ENOMEM</code></td><td><code>error.OutOfMemory</code></td></tr>
+                <tr><td><code>EPERM</code>, <code>EACCES</code></td><td><code>error.PermissionDenied</code></td></tr>
+                <tr><td><code>EMFILE</code></td><td><code>error.ProcessFdQuotaExceeded</code></td></tr>
+                <tr><td><code>ENFILE</code></td><td><code>error.SystemFdQuotaExceeded</code></td></tr>
+                <tr><td><code>ENOSYS</code>, <code>EOPNOTSUPP</code></td><td><code>error.NotSupported</code></td></tr>
+                <tr><td><code>EBUSY</code></td><td><code>error.DeviceBusy</code></td></tr>
+                <tr><td><code>EAGAIN</code></td><td><code>error.WouldBlock</code></td></tr>
+                <tr><td><code>EINTR</code></td><td><code>error.Interrupted</code></td></tr>
+                <tr><td><code>EBADF</code></td><td><code>error.BadFileDescriptor</code></td></tr>
+                <tr><td><code>EFAULT</code></td><td><code>error.BadAddress</code></td></tr>
+                <tr><td>anything else</td><td><code>error.Unexpected</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>Test: <em>unwrap passes results through and maps errnos to errors</em> walks the whole table, plus <code>ENOENT</code> and <code>EPIPE</code>, which must become <code>error.Unexpected</code>.</p>
+
+          <h3>3. <code>setup</code>: <code>src/sys.zig</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/sys.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/sys.zig
+pub fn setup(entries: u32, params: *linux.io_uring_params) Error!fd_t</code></pre>
+          </figure>
+
+          <p>Call <code>linux.io_uring_setup(entries, params)</code>, unwrap it, return the fd as <code>fd_t</code> (<code>i32</code>). Pass <code>params</code> straight through and <strong>don't modify it</strong>.</p>
+
+          <p>Tests:</p>
+          <ul>
+            <li><em>setup(8) returns a ring fd and fills in params</em>: open fd, <code>sq_entries == 8</code>, <code>cq_entries == 16</code>, <code>features != 0</code>, <code>sq_off.array</code> and <code>cq_off.cqes</code> non-zero.</li>
+            <li><em>setup rounds entries up to a power of two</em>: 5→8, 1→1, 100→128, 4096→4096, each with <code>cq = 2 × sq</code>.</li>
+            <li><em>setup(0) fails with error.InvalidArgument</em>.</li>
+            <li><em>IORING_SETUP_CQSIZE picks the CQ size</em>: entries 4, <code>flags = CQSIZE</code>, <code>cq_entries = 64</code> gives sq 4 / cq 64. This one fails if you zero <code>params</code>.</li>
+            <li><em>the kernel has the features later stages rely on</em>: <code>SINGLE_MMAP</code>, <code>NODROP</code>, <code>FAST_POLL</code>, <code>EXT_ARG</code>. If this fails, your kernel is too old (you need 5.19+).</li>
+          </ul>
+
+          <h3>4. <code>enter</code>: <code>src/sys.zig</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/sys.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/sys.zig
+pub fn enter(fd: fd_t, to_submit: u32, min_complete: u32, flags: u32) Error!u32</code></pre>
+          </figure>
+
+          <p>Call <code>linux.io_uring_enter(fd, to_submit, min_complete, flags, null)</code>, unwrap it, return the count as <code>u32</code>.</p>
+
+          <p>Test: <em>enter with nothing to do returns 0</em>: <code>enter(fd, 0, 0, 0) == 0</code> on a real ring, and <code>enter(-1, 0, 0, 0)</code> fails with <code>error.BadFileDescriptor</code>.</p>
+
+          <h3>5. <code>writeParams</code>: <code>projects/01-xray/src/ring.zig</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn writeParams(w: *Io.Writer, p: *const Params) Io.Writer.Error!void</code></pre>
+          </figure>
+
+          <p>Write exactly two lines:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">text</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text"># output format of ring.writeParams
+io_uring: sq_entries=&lt;d&gt; cq_entries=&lt;d&gt; flags=0x&lt;lowercase hex, no padding&gt;\n
+features:[ NAME]...\n</code></pre>
+          </figure>
+
+          <ul>
+            <li>Names come from <code>ring.feature_names</code>, <strong>in table order</strong>, each preceded by one space.</li>
+            <li>Set bits not in the table are appended <strong>once</strong>, together, as <code> +0x&lt;hex&gt;</code>.</li>
+            <li>If <code>features == 0</code>, the second line is <code>features: (none)\n</code>.</li>
+            <li><strong>Don't flush.</strong> The caller owns the writer (<code>main.zig</code> prints more lines after yours).</li>
+          </ul>
+
+          <p>Tests:</p>
+          <ul>
+            <li><em>writeParams prints the exact summary</em>: <code>SINGLE_MMAP|NODROP|EXT_ARG</code> gives <code>io_uring: sq_entries=8 cq_entries=16 flags=0x0\nfeatures: SINGLE_MMAP NODROP EXT_ARG\n</code>.</li>
+            <li><em>writeParams: flags in hex, no features, unknown bits</em>: <code>flags = CQSIZE|SUBMIT_ALL</code> gives <code>flags=0x88</code> and <code>features: (none)</code>. <code>SINGLE_MMAP | 1&lt;&lt;31</code> gives <code>features: SINGLE_MMAP +0x80000000</code>.</li>
+            <li><em>writeParams on a real ring</em>: the output contains <code>io_uring: sq_entries=8 cq_entries=16 </code> and <code> SINGLE_MMAP NODROP</code>.</li>
+          </ul>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>The -4096 boundary.</strong> The tempting one-liner <code>if (signed &lt; 0) return @intCast(-signed);</code> passes every "is it an error?" test you'd think of, and then the first test that probes the boundary catches it:</p>
+            <div class="terminal" role="region" aria-label="Example terminal output">
+              <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+              <pre><code><span class="term-line">── stage 01 — Hello, ring fd ──</span>
+<span class="term-line term-fail">  ✗ errnoOf: success values decode to 0</span>
+<span class="term-line">      errnoOf(-4096 as usize): expected 0, got 4096</span>
+<span class="term-line">      hint: only -4095..-1 are errors; -4096 and below are valid results (think: a high mmap address)</span></code></pre>
+            </div>
+            <p>The <code>0x8000_0000_0000_0000</code> case in the same test catches the other classic version, "negate first, then range-check" (<code>const e = -signed; if (e &gt; 0 and e &lt; 4096) ...</code>). That value is <code>minInt(isize)</code>, and negating it overflows, which is a safety-checked panic in Debug builds. Check the range on <code>signed</code> first and negate only inside it.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Zeroing <code>params</code> inside <code>setup</code>.</strong> <code>setup(8)</code> still works and so does the rounding test, so it looks fine. Then this:</p>
+            <div class="terminal" role="region" aria-label="Example terminal output">
+              <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+              <pre><code><span class="term-line term-fail">  ✗ IORING_SETUP_CQSIZE picks the CQ size</span>
+<span class="term-line">      cq_entries: expected 64, got 8</span>
+<span class="term-line">      hint: keep the caller's flags and cq_entries; do not zero params inside setup</span></code></pre>
+            </div>
+            <p>You wiped the <code>IORING_SETUP_CQSIZE</code> flag, so the kernel fell back to <code>2 × sq_entries</code>. Zeroing is the <em>caller's</em> job: the tests do <code>std.mem.zeroes(linux.io_uring_params)</code>, and so will your <code>Ring.init</code> in Stage 02.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Unknown bits, printed once.</strong> Don't loop over all 32 bits printing <code>+0x...</code> for each one you don't recognise. Build a <code>known</code> mask from <code>feature_names</code> while you print, then print <code>features &amp; ~known</code> once, if it's non-zero. And remember <code>{x}</code> gives you the hex digits, not the <code>0x</code>, which is literal text in your format string.</p>
+          </aside>
+        </section>
+
+        <section class="section section--hints" id="hints">
+          <h2>Hints</h2>
+
+          <h3>errnoOf</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: errnoOf</summary>
+              <div class="hint__body">
+                <p>You have a <code>usize</code> and need to know whether, read as a signed number, it falls in a small window just below zero. Zig has one builtin that reinterprets bits without changing them.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: errnoOf</summary>
+              <div class="hint__body">
+                <p><code>const signed: isize = @bitCast(rc);</code>. Then it's a range check with two bounds, <code>-4096 &lt; signed &lt; 0</code>. Inside the range the errno is <code>-signed</code>, which fits a <code>u16</code> (the largest is 4095), so <code>@intCast</code> is safe <em>there</em>. Outside it, return 0. Do the range check before you negate anything.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: errnoOf</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/sys.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/sys.zig
+pub fn errnoOf(rc: usize) u16 {
+    const signed: isize = @bitCast(rc);
+    if (/* strictly between -4096 and 0 */) return @intCast(/* ? */);
+    return 0;
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>unwrap</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: unwrap</summary>
+              <div class="hint__body">
+                <p>Reuse <code>errnoOf</code>. Zero means "pass it through". For everything else you need to compare an integer against named errno values, and <code>std.os.linux</code> already has an enum of them.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: unwrap</summary>
+              <div class="hint__body">
+                <p>Turn the errno into a <code>linux.E</code> with <code>@enumFromInt</code> and <code>switch</code> on it. Several errnos can share an arm (<code>.PERM, .ACCES =&gt; ...</code>). Because <code>linux.E</code> is non-exhaustive, you need an <code>else</code> arm anyway, and that's where <code>error.Unexpected</code> goes. Return the switch expression directly.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: unwrap</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/sys.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/sys.zig
+pub fn unwrap(rc: usize) Error!usize {
+    const e = errnoOf(rc);
+    if (e == 0) return rc;
+    return switch (@as(linux.E, @enumFromInt(e))) {
+        .INVAL =&gt; error.InvalidArgument,
+        .NOMEM =&gt; error.OutOfMemory,
+        .PERM, .ACCES =&gt; error.PermissionDenied,
+        // ... MFILE, NFILE, NOSYS/OPNOTSUPP, BUSY, AGAIN, INTR, BADF, FAULT
+        else =&gt; error.Unexpected,
+    };
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>setup and enter</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: setup and enter</summary>
+              <div class="hint__body">
+                <p>Both are one line of real work. The raw wrappers in <code>std.os.linux</code> already exist and already return <code>usize</code>. Your job is the conversion on the way out.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: setup and enter</summary>
+              <div class="hint__body">
+                <p>Call <code>linux.io_uring_setup(entries, params)</code> (or <code>linux.io_uring_enter(fd, to_submit, min_complete, flags, null)</code>), pass the result through <code>try unwrap(...)</code>, and narrow it with <code>@intCast</code> to <code>fd_t</code> or <code>u32</code>. The narrowing is safe: an fd fits an <code>i32</code>, and <code>enter</code> never returns more than <code>to_submit</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: setup and enter</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/sys.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/sys.zig
+pub fn setup(entries: u32, params: *linux.io_uring_params) Error!fd_t {
+    const rc = linux.io_uring_setup(/* pass both straight through */);
+    return @intCast(try /* ? */);
+}</code></pre>
+                </figure>
+                <p><code>enter</code> is the same shape, with <code>null</code> as the last argument to <code>linux.io_uring_enter</code>. If <code>enter(-1, ...)</code> gives you <code>error.Unexpected</code> instead of <code>error.BadFileDescriptor</code>, the bug is in your <code>unwrap</code> table, not in <code>enter</code>.</p>
+              </div>
+            </details>
+          </div>
+
+          <h3>writeParams</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: writeParams</summary>
+              <div class="hint__body">
+                <p>The first line is a single <code>print</code>. The second is a loop over a table you were given. What do you need to <em>remember</em> during that loop so you can work out the leftovers afterwards?</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: writeParams</summary>
+              <div class="hint__body">
+                <ol>
+                  <li><code>try w.print("io_uring: sq_entries={d} cq_entries={d} flags=0x{x}\n", .{ ... });</code></li>
+                  <li><code>try w.writeAll("features:");</code></li>
+                  <li>If <code>p.features == 0</code>, write <code>" (none)\n"</code> and return.</li>
+                  <li>Walk <code>feature_names</code>. OR each <code>f.bit</code> into a <code>known: u32</code>, and if <code>p.features &amp; f.bit</code> is set, print <code>" {s}"</code> with the name.</li>
+                  <li><code>const unknown = p.features &amp; ~known;</code>. If it's non-zero, print <code>" +0x{x}"</code>.</li>
+                  <li>Write the final <code>"\n"</code>. Don't call <code>flush</code>.</li>
+                </ol>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: writeParams</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/ring.zig
+pub fn writeParams(w: *Io.Writer, p: *const Params) Io.Writer.Error!void {
+    try w.print("io_uring: sq_entries={d} cq_entries={d} flags=0x{x}\n", .{ p.sq_entries, p.cq_entries, p.flags });
+    try w.writeAll("features:");
+    if (p.features == 0) { /* (none) line, return */ }
+    var known: u32 = 0;
+    for (feature_names) |f| {
+        known |= f.bit;
+        if (/* bit set */) try w.print(" {s}", .{f.name});
+    }
+    // leftover bits, once, as " +0x..."
+    try w.writeAll("\n");
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section section--checkpoint" id="checkpoint">
+          <h2>Checkpoint</h2>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest test 01</span></span></code></pre>
+          </div>
+
+          <p><strong>Before you start</strong> (stage 00 done), the runner stops at your first stub:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line">── stage 01 — Hello, ring fd ──</span>
+<span class="term-line term-fail">  ✗ errnoOf: success values decode to 0</span>
+<span class="term-line term-dim">      TODO(stage 01): sys.errnoOf: decode -errno from a raw syscall return value</span>
+<span class="term-line term-dim">      This function is still a stub. Implement it (see the lesson and STAGES.md), then re-run.</span>
+
+
+<span class="term-line">Summary</span>
+<span class="term-line term-pass">  ✓ stage 00 — Zig 0.16 catch-up</span>
+<span class="term-line term-fail">  ✗ stage 01 — Hello, ring fd</span>
+
+<span class="term-line">Stage 01 needs work. Fix it and run ./quest test 01 again.</span></code></pre>
+          </div>
+
+          <p><strong>When everything works:</strong></p>
+
+          <div class="checkpoint-card">
+            <p class="checkpoint-card__label">Run the checkpoint</p>
+            <div class="checkpoint-card__command"><span class="term-prompt">$</span>./quest test 01</div>
+            <div class="checkpoint-card__passing">
+              <p>Passing looks like:</p>
+              <div class="terminal" role="region" aria-label="Example terminal output">
+                <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+                <pre><code><span class="term-line">Proxy Quest · 01-xray · stages 00..01 · docker (aarch64-linux-musl)</span>
+
+<span class="term-line">building test binaries...</span>
+
+<span class="term-line">── stage 00 — Zig 0.16 catch-up ──</span>
+<span class="term-line term-pass">  ✓ writeBanner prints the exact banner line</span>
+<span class="term-line term-pass">  ✓ writeBanner does not pad two-digit stages further</span>
+<span class="term-line term-pass">  ✓ writeReport numbers lines and flushes them to the sink</span>
+<span class="term-line term-pass">  ✓ writeReport with a tiny buffer still delivers every byte</span>
+<span class="term-line term-pass">  ✓ writeReport with no lines</span>
+<span class="term-line term-pass">  ✓ parsePorts parses a clean list</span>
+<span class="term-line term-pass">  ✓ parsePorts trims whitespace and skips empty items</span>
+<span class="term-line term-pass">  ✓ parsePorts of an empty string is an empty slice</span>
+<span class="term-line term-pass">  ✓ parsePorts rejects bad ports without leaking</span>
+
+<span class="term-line term-dim">  9 passed, 0 skipped, 0 failed</span>
+
+<span class="term-line">── stage 01 — Hello, ring fd ──</span>
+<span class="term-line term-pass">  ✓ errnoOf: success values decode to 0</span>
+<span class="term-line term-pass">  ✓ errnoOf: -errno values decode to the errno</span>
+<span class="term-line term-pass">  ✓ unwrap passes results through and maps errnos to errors</span>
+<span class="term-line term-pass">  ✓ setup(8) returns a ring fd and fills in params</span>
+<span class="term-line term-pass">  ✓ setup rounds entries up to a power of two</span>
+<span class="term-line term-pass">  ✓ setup(0) fails with error.InvalidArgument</span>
+<span class="term-line term-pass">  ✓ IORING_SETUP_CQSIZE picks the CQ size</span>
+<span class="term-line term-pass">  ✓ the kernel has the features later stages rely on</span>
+<span class="term-line term-pass">  ✓ writeParams prints the exact summary</span>
+<span class="term-line term-pass">  ✓ writeParams: flags in hex, no features, unknown bits</span>
+<span class="term-line term-pass">  ✓ writeParams on a real ring</span>
+<span class="term-line term-pass">  ✓ enter with nothing to do returns 0</span>
+
+<span class="term-line term-dim">  12 passed, 0 skipped, 0 failed</span>
+
+<span class="term-line">Summary</span>
+<span class="term-line term-pass">  ✓ stage 00 — Zig 0.16 catch-up</span>
+<span class="term-line term-pass">  ✓ stage 01 — Hello, ring fd</span>
+
+<span class="term-line">All stages up to 01 pass. Next: ./quest test 02</span></code></pre>
+              </div>
+            </div>
+            <div class="checkpoint-card__actions">
+              <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark stage complete</button>
+              <small>Marks this stage done on this device.</small>
+            </div>
+          </div>
+
+          <p>Now ask your kernel about itself. <code>xray params [entries]</code> (in <code>src/main.zig</code>) zeroes a params struct, calls your <code>setup</code> and <code>writeParams</code>, and then prints the raw offsets. This is Docker Desktop's LinuxKit 6.5.11 kernel on Apple Silicon:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- params 8</span></span>
+<span class="term-line">io_uring: sq_entries=8 cq_entries=16 flags=0x0</span>
+<span class="term-line">features: SINGLE_MMAP NODROP SUBMIT_STABLE RW_CUR_POS CUR_PERSONALITY FAST_POLL POLL_32BITS SQPOLL_NONFIXED EXT_ARG NATIVE_WORKERS RSRC_TAGS CQE_SKIP LINKED_FILE REG_REG_RING</span>
+<span class="term-line">sq_off: head=0 tail=64 ring_mask=256 ring_entries=264 flags=276 dropped=272 array=576</span>
+<span class="term-line">cq_off: head=128 tail=192 ring_mask=260 ring_entries=268 overflow=284 cqes=320</span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- params 5</span></span>
+<span class="term-line">io_uring: sq_entries=8 cq_entries=16 flags=0x0</span>
+<span class="term-line">...</span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- params 32768</span></span>
+<span class="term-line">io_uring: sq_entries=32768 cq_entries=65536 flags=0x0</span>
+<span class="term-line">...</span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- params 0</span></span>
+<span class="term-line">error: InvalidArgument</span></code></pre>
+          </div>
+
+          <p>(<code>params 0</code> also prints an error return trace that ends in your <code>unwrap</code> and <code>setup</code>. That's <code>main</code> returning the error. Your errno decoding made it all the way to the top.)</p>
+
+          <p>Look at the offsets and notice two things for next time. The head and tail fields are 64 bytes apart. And <code>sq_off.array</code> <strong>changes with the ring size</strong> while every other offset stays put: <code>array=576</code> for 8 entries, <code>448</code> for 4, <code>384</code> for 1, <code>131392</code> for 4096. Stage 02 explains both.</p>
+        </section>
+
+        <section class="section section--stretch" id="stretch-goal">
+          <h2>Stretch goal</h2>
+          <p>Optional and untested. Keep <code>./quest test 01</code> green.</p>
+          <ol>
+            <li><strong>Find the ceiling.</strong> Run <code>./quest run -- params 32769</code> and get <code>InvalidArgument</code>. <code>main.zig</code> always passes <code>flags = 0</code>, so write a scratch test that sets <code>IORING_SETUP_CLAMP</code> and shows 32769 coming back as 32768 / 65536. Then try <code>CQSIZE</code> with <code>cq_entries</code> smaller than the SQ.</li>
+            <li><strong>Predict <code>sq_off.array</code>.</strong> From the four values above, work out a formula for <code>array</code> in terms of <code>cq_entries</code>, the 16-byte CQE size and a 64-byte alignment. Check it with <code>params 1</code>, <code>params 100</code> and <code>params 4096</code>. (The answer is the first thing in Stage 02.)</li>
+            <li><strong>Meet your ring in <code>/proc</code>.</strong> In a scratch program (run it with <code>./quest shell</code>), create a ring and print <code>readlink("/proc/self/fd/&lt;fd&gt;")</code>, which says <code>anon_inode:[io_uring]</code>. Then dump <code>/proc/self/fdinfo/&lt;fd&gt;</code>. On 6.x kernels the ring describes itself there (see <code>io_uring/fdinfo.c</code>): masks, heads, tails and pending entries. You'll recognise every field by Stage 03.</li>
+            <li><strong>Decode a foreign kernel.</strong> If you have a real Linux box or a cloud VM, run <code>xray params</code> there and compare. A missing bit tells you which release introduced what, using the table above.</li>
+          </ol>
+        </section>
+
+        <section class="section section--reading" id="further-reading">
+          <h2>Further reading</h2>
+          <ul class="reading-list">
+            <li><strong>Man pages</strong>: <code>io_uring_setup(2)</code> (every params field, every <code>IORING_SETUP_*</code> and <code>IORING_FEAT_*</code> flag, and the errors), <code>io_uring_enter(2)</code>, <code>io_uring(7)</code> (the big picture), <code>syscall(2)</code> (the per-architecture register convention table) and <code>errno(3)</code>. Online: <a href="https://man7.org/linux/man-pages/man2/io_uring_setup.2.html" target="_blank" rel="noopener">https://man7.org/linux/man-pages/man2/io_uring_setup.2.html</a>.</li>
+            <li><strong>Kernel source</strong> (<a href="https://elixir.bootlin.com/linux/v6.5/source" target="_blank" rel="noopener">https://elixir.bootlin.com/linux/v6.5/source</a>):
+              <ul>
+                <li><code>io_uring/io_uring.c</code>: <code>SYSCALL_DEFINE2(io_uring_setup, ...)</code>, <code>io_uring_setup()</code> (copies params in, rejects non-zero <code>resv</code> and unknown flags), <code>io_uring_create()</code> (the sizing logic above, <code>p-&gt;features = ...</code>, and the <code>sq_off</code>/<code>cq_off</code> fill-in)</li>
+                <li><code>include/uapi/linux/io_uring.h</code>: the ABI, including <code>struct io_uring_params</code>, <code>IORING_SETUP_*</code> and <code>IORING_FEAT_*</code></li>
+                <li><code>include/linux/err.h</code>: <code>MAX_ERRNO</code> (4095) and <code>IS_ERR_VALUE</code></li>
+                <li><code>io_uring/fdinfo.c</code>: what <code>/proc/self/fdinfo</code> shows for a ring</li>
+              </ul>
+            </li>
+            <li><strong>Jens Axboe, "Efficient IO with io_uring"</strong> (<a href="https://kernel.dk/io_uring.pdf" target="_blank" rel="noopener">https://kernel.dk/io_uring.pdf</a>): the original design doc. Read sections 1–5 now.</li>
+            <li><strong>Zig std</strong> (<code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/os/linux.zig</code>): <code>io_uring_setup</code>, <code>io_uring_enter</code>, <code>errno</code>, <code>E</code>, <code>io_uring_params</code>, <code>io_sqring_offsets</code>, <code>io_cqring_offsets</code>, <code>IORING_SETUP_*</code>, <code>IORING_FEAT_*</code>.</li>
+            <li><strong>musl</strong> <code>src/internal/syscall_ret.c</code>: the whole libc errno convention in five lines.</li>
+            <li><strong>In this repo</strong>: <code>projects/01-xray/STAGES.md</code> (Stage 01 contract), <code>projects/01-xray/tests/stage01.zig</code>, and <code>cmdParams</code> in <code>projects/01-xray/src/main.zig</code>.</li>
+          </ul>
+        </section>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Stage navigation">
+        <a class="stage-nav__link stage-nav__link--prev" href="00-zig-catchup.html">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">Stage 00 · Zig 0.16 catch-up</span>
+        </a>
+        <a class="stage-nav__link stage-nav__link--next" href="02-mapping-the-rings.html">
+          <span class="stage-nav__dir">Next →</span>
+          <span class="stage-nav__title">Stage 02 · Mapping the rings</span>
+        </a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="../index.html">Course home</a></p>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,378 @@
+#!/usr/bin/env bash
+# Proxy Quest runner.
+#
+#   ./quest doctor            check zig, docker and io_uring availability
+#   ./quest test NN           build + run stages 00..NN in order (stops at the first failure)
+#   ./quest test              same as ./quest test 08
+#   ./quest run [-O MODE] -- ARGS...
+#                             build the xray CLI and run it (in Docker on macOS)
+#   ./quest shell [-O MODE]   open a shell in the container with xray on $PATH
+#
+#   -O MODE picks the optimize mode of the xray CLI build for run/shell:
+#   Debug (default), ReleaseSafe, ReleaseFast or ReleaseSmall. Use
+#   -O ReleaseFast for benchmarks (nop, readbench): Debug overhead dominates
+#   per-op timings. Tests are always Debug builds.
+#
+#   In Docker, run and shell mount the named volume $QUEST_VOLUME at /data.
+#   A named volume lives on the VM's ext4 disk, not on the container's
+#   overlayfs, so O_DIRECT reads there (xray readbench --direct) measure the
+#   storage and survive between runs. Create a test file with:
+#     dd if=/dev/urandom of=/data/f bs=1M count=8 && sync
+#
+# Environment:
+#   QUEST_DIR      project workspace (default: projects/01-xray)
+#                  e.g. QUEST_DIR=.reference/01-xray ./quest test 08
+#   QUEST_IMAGE    container image (default: alpine:3.20)
+#   QUEST_TIMEOUT  per-stage timeout in seconds (default: 120)
+#   QUEST_DOCKER=1 force Docker even on Linux
+#   QUEST_PORTS    extra ports to publish for run/shell, e.g. "9000 9001"
+#   QUEST_OPTIMIZE default for -O (run/shell), e.g. QUEST_OPTIMIZE=ReleaseFast
+#   QUEST_VOLUME   named Docker volume mounted at /data (default: proxy-quest-data)
+#   QUEST_TRACE=1  print error return traces for failing tests
+#   ZIG            zig binary (default: zig)
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+QUEST_DIR="${QUEST_DIR:-projects/01-xray}"
+[[ "$QUEST_DIR" = /* ]] || QUEST_DIR="$ROOT/$QUEST_DIR"
+IMAGE="${QUEST_IMAGE:-alpine:3.20}"
+STAGE_TIMEOUT="${QUEST_TIMEOUT:-120}"
+OPTIMIZE="${QUEST_OPTIMIZE:-Debug}"
+VOLUME="${QUEST_VOLUME:-proxy-quest-data}"
+ZIG="${ZIG:-zig}"
+REQUIRED_ZIG="0.16.0"
+MAX_STAGE=8
+CACHE="$ROOT/.quest-cache"
+
+TITLES=(
+  "Zig 0.16 catch-up"
+  "Hello, ring fd"
+  "Mapping the rings"
+  "First light: NOP"
+  "Batching & pressure"
+  "Real I/O: files & NVMe"
+  "Echo on the ring"
+  "The first reverse proxy"
+  "X-Ray vision"
+)
+
+if [[ -t 1 ]]; then
+  export QUEST_COLOR="${QUEST_COLOR:-1}"
+  RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; DIM=$'\e[2m'; BOLD=$'\e[1m'; RESET=$'\e[0m'
+else
+  RED=""; GREEN=""; YELLOW=""; DIM=""; BOLD=""; RESET=""
+fi
+
+die() { echo "${RED}error:${RESET} $*" >&2; exit 1; }
+
+# --- platform ---------------------------------------------------------------
+
+linux_arch() {
+  case "$(uname -m)" in
+    arm64|aarch64) echo aarch64 ;;
+    x86_64|amd64) echo x86_64 ;;
+    *) uname -m ;;
+  esac
+}
+
+if [[ "$(uname -s)" == "Linux" && -z "${QUEST_DOCKER:-}" ]]; then
+  MODE=native
+else
+  MODE=docker
+fi
+TARGET="$(linux_arch)-linux-musl"
+
+# --init: docker-init becomes PID 1, so `timeout` (and Ctrl-C) can actually
+# signal the program. Without it the program itself is PID 1, and PID 1
+# ignores SIGTERM unless it installs a handler, so the per-stage timeout
+# never fired and hung containers were left behind.
+DOCKER_FLAGS=(--rm --init --security-opt seccomp=unconfined)
+
+ensure_image() {
+  [[ "$MODE" == docker ]] || return 0
+  command -v docker >/dev/null 2>&1 || die "docker not found. Install Docker Desktop (or run on a Linux host)."
+  docker info >/dev/null 2>&1 || die "docker daemon is not running. Start Docker Desktop and retry."
+  if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    echo "${DIM}pulling $IMAGE ...${RESET}"
+    docker pull -q "$IMAGE" >/dev/null || die "could not pull $IMAGE"
+  fi
+}
+
+# run_in_linux DIR BINARY [ARGS...]: run DIR/BINARY natively or in the container
+run_in_linux() {
+  local dir="$1" bin="$2"; shift 2
+  if [[ "$MODE" == native ]]; then
+    (cd /tmp && QUEST_COLOR="${QUEST_COLOR:-}" timeout "$STAGE_TIMEOUT" "$dir/$bin" "$@")
+  else
+    local -a env=()
+    [[ -n "${QUEST_TRACE:-}" ]] && env+=(-e QUEST_TRACE=1)
+    [[ -n "${QUEST_COLOR:-}" ]] && env+=(-e QUEST_COLOR=1)
+    docker run "${DOCKER_FLAGS[@]}" ${env[@]+"${env[@]}"} \
+      -v "$dir":/quest:ro -w /tmp "$IMAGE" timeout "$STAGE_TIMEOUT" "/quest/$bin" "$@"
+  fi
+}
+
+# --- test -------------------------------------------------------------------
+
+cmd_test() {
+  local upto="${1:-$MAX_STAGE}"
+  [[ "$upto" =~ ^[0-9]+$ ]] || die "usage: ./quest test NN   (NN = 00..0$MAX_STAGE)"
+  upto=$((10#$upto))
+  (( upto <= MAX_STAGE )) || die "stage must be between 00 and 0$MAX_STAGE"
+  [[ -f "$QUEST_DIR/build.zig" ]] || die "no build.zig in $QUEST_DIR"
+
+  local NN; NN=$(printf "%02d" "$upto")
+  echo "${BOLD}Proxy Quest${RESET} ${DIM}· $(basename "$QUEST_DIR") · stages 00..$NN · $MODE ($TARGET)${RESET}"
+  echo
+
+  echo "${DIM}building test binaries...${RESET}"
+  local log
+  log="$(cd "$QUEST_DIR" && "$ZIG" build tests -Dtarget="$TARGET" -Dupto="$upto" --summary none 2>&1)"
+  if [[ $? -ne 0 ]]; then
+    echo "$log"
+    echo
+    echo "${RED}✗ build failed${RESET}: fix the compile errors above, then run ./quest test $NN again."
+    exit 1
+  fi
+  ensure_image
+
+  local bindir="$QUEST_DIR/zig-out/tests"
+  local -a status=()
+  local failed_at=-1
+  local i
+  for ((i = 0; i <= upto; i++)); do
+    local s; s=$(printf "%02d" "$i")
+    echo
+    echo "${BOLD}── stage $s — ${TITLES[$i]} ──${RESET}"
+    run_in_linux "$bindir" "stage$s"
+    local rc=$?
+    if [[ $rc -eq 0 ]]; then
+      status[$i]=pass
+    else
+      status[$i]=fail
+      case $rc in
+        124|143) echo "  ${RED}✗ stage $s timed out after ${STAGE_TIMEOUT}s${RESET} (something is blocking forever)";;
+        134) echo "  ${DIM}(aborted)${RESET}";;
+        137) echo "  ${RED}✗ killed (SIGKILL)${RESET}: out of memory, or stopped from outside (docker stop/kill, Docker Desktop restarting)";;
+        139) if [[ "$s" == "00" ]]; then
+               echo "  ${RED}✗ crashed (SIGSEGV)${RESET}: often an \"Invalid free\": did you return list.items instead of list.toOwnedSlice(gpa)?"
+             else
+               echo "  ${RED}✗ segmentation fault${RESET}: a bad pointer, often a wrong mmap offset, an unmasked ring index, or freeing memory you don't own"
+             fi;;
+      esac
+      failed_at=$i
+      break
+    fi
+  done
+
+  echo
+  echo "${BOLD}Summary${RESET}"
+  for ((i = 0; i <= upto; i++)); do
+    local s; s=$(printf "%02d" "$i")
+    case "${status[$i]:-}" in
+      pass) echo "  ${GREEN}✓${RESET} stage $s — ${TITLES[$i]}";;
+      fail) echo "  ${RED}✗${RESET} stage $s — ${TITLES[$i]}";;
+      *)    echo "  ${DIM}· stage $s — ${TITLES[$i]} (not run)${RESET}";;
+    esac
+  done
+  echo
+  if (( failed_at >= 0 )); then
+    local f; f=$(printf "%02d" "$failed_at")
+    echo "${YELLOW}Stage $f needs work.${RESET} Fix it and run ${BOLD}./quest test $NN${RESET} again."
+    exit 1
+  fi
+  if (( upto < MAX_STAGE )); then
+    echo "${GREEN}All stages up to $NN pass.${RESET} Next: ${BOLD}./quest test $(printf "%02d" $((upto + 1)))${RESET}"
+  else
+    echo "${GREEN}All stages pass. X-Ray complete!${RESET} Try: ./quest run -- proxy --listen :8080 --upstream 127.0.0.1:9000 --xray"
+  fi
+}
+
+# --- run / shell -------------------------------------------------------------
+
+# parse_optimize ARGS...: consume leading -O MODE / -OMODE / --optimize MODE
+# options (sets OPTIMIZE); prints how many args were consumed.
+OPT_SHIFT=0
+parse_optimize() {
+  OPT_SHIFT=0
+  while (( $# > 0 )); do
+    case "$1" in
+      -O|--optimize) [[ $# -ge 2 ]] || die "-O needs a mode (Debug, ReleaseSafe, ReleaseFast, ReleaseSmall)"
+                     OPTIMIZE="$2"; shift 2; OPT_SHIFT=$((OPT_SHIFT + 2));;
+      -O*) OPTIMIZE="${1#-O}"; shift; OPT_SHIFT=$((OPT_SHIFT + 1));;
+      *) break;;
+    esac
+  done
+  case "$OPTIMIZE" in
+    Debug|ReleaseSafe|ReleaseFast|ReleaseSmall) ;;
+    *) die "unknown optimize mode '$OPTIMIZE' (use Debug, ReleaseSafe, ReleaseFast or ReleaseSmall)";;
+  esac
+}
+
+build_exe() {
+  local log
+  [[ "$OPTIMIZE" == Debug ]] || echo "${DIM}building xray with -Doptimize=$OPTIMIZE${RESET}" >&2
+  log="$(cd "$QUEST_DIR" && "$ZIG" build -Dtarget="$TARGET" -Doptimize="$OPTIMIZE" --summary none 2>&1)" || { echo "$log"; die "build failed"; }
+}
+
+# stage_exe: copy zig-out/bin/xray into $CACHE/bin/<checksum>/ and set BIN_DIR.
+# zig build replaces the binary by renaming a new file over it, and Docker
+# Desktop's file sharing can briefly keep serving the old directory entry
+# ("exec /quest/xray failed: No such file or directory"). A directory named
+# after the content is new whenever the binary changes, so it is never stale.
+BIN_DIR=""
+stage_exe() {
+  local src="$QUEST_DIR/zig-out/bin/xray" sum
+  sum="$(cksum < "$src" | cut -d' ' -f1)"
+  BIN_DIR="$CACHE/bin/$sum"
+  if [[ ! -x "$BIN_DIR/xray" ]]; then
+    mkdir -p "$BIN_DIR.tmp.$$" && cp "$src" "$BIN_DIR.tmp.$$/xray" && mv "$BIN_DIR.tmp.$$" "$BIN_DIR" 2>/dev/null \
+      || rm -rf "$BIN_DIR.tmp.$$"
+    # keep the 6 most recent builds
+    ls -1dt "$CACHE"/bin/*/ 2>/dev/null | tail -n +7 | while IFS= read -r d; do rm -rf "$d"; done
+  fi
+}
+
+port_flags() {
+  # Publish the port of every --listen value, plus $QUEST_PORTS.
+  local -a ports=()
+  local prev=""
+  for a in "$@"; do
+    if [[ "$prev" == "--listen" ]]; then ports+=("${a##*:}"); fi
+    prev="$a"
+  done
+  for p in ${QUEST_PORTS:-}; do ports+=("$p"); done
+  for p in ${ports[@]+"${ports[@]}"}; do [[ -n "$p" ]] && printf -- "-p\n%s:%s\n" "$p" "$p"; done
+}
+
+cmd_run() {
+  parse_optimize "$@"; shift "$OPT_SHIFT"
+  [[ "${1:-}" == "--" ]] && shift
+  build_exe
+  if [[ "$MODE" == native ]]; then
+    exec "$QUEST_DIR/zig-out/bin/xray" "$@"
+  fi
+  ensure_image
+  stage_exe
+  local -a pf=()
+  while IFS= read -r line; do pf+=("$line"); done < <(port_flags "$@")
+  local -a tty=()
+  [[ -t 0 && -t 1 ]] && tty=(-it)
+  exec docker run "${DOCKER_FLAGS[@]}" ${tty[@]+"${tty[@]}"} ${pf[@]+"${pf[@]}"} \
+    -v "$BIN_DIR":/quest:ro -v "$QUEST_DIR":/work -v "$VOLUME":/data -w /work \
+    "$IMAGE" /quest/xray "$@"
+}
+
+cmd_shell() {
+  parse_optimize "$@"; shift "$OPT_SHIFT"
+  (( $# == 0 )) || die "usage: ./quest shell [-O MODE]"
+  build_exe
+  if [[ "$MODE" == native ]]; then
+    echo "On Linux, just run $QUEST_DIR/zig-out/bin/xray directly."
+    exit 0
+  fi
+  ensure_image
+  stage_exe
+  local -a pf=()
+  for p in ${QUEST_PORTS:-8080 9000}; do pf+=(-p "$p:$p"); done
+  # -i always (so `echo 'xray params' | ./quest shell` works); -t only for a terminal.
+  local -a tty=(-i)
+  [[ -t 0 ]] && tty=(-it)
+  echo "${DIM}xray ($OPTIMIZE) is on \$PATH; ports published: ${QUEST_PORTS:-8080 9000}; volume $VOLUME at /data (ext4, O_DIRECT-friendly). Try:${RESET}" >&2
+  echo "${DIM}  xray echo --listen :9000 &  xray proxy --listen :8080 --upstream 127.0.0.1:9000 --xray${RESET}" >&2
+  echo "${DIM}  dd if=/dev/urandom of=/data/f bs=1M count=8 && sync && xray readbench /data/f --qd 32 --direct${RESET}" >&2
+  exec docker run "${DOCKER_FLAGS[@]}" "${tty[@]}" ${pf[@]+"${pf[@]}"} \
+    -v "$BIN_DIR":/quest:ro -v "$QUEST_DIR":/work -v "$VOLUME":/data -w /work \
+    -e PATH="/quest:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "$IMAGE" sh
+}
+
+# --- doctor ------------------------------------------------------------------
+
+cmd_doctor() {
+  local bad=0
+  ok()   { echo "  ${GREEN}✓${RESET} $*"; }
+  warn() { echo "  ${YELLOW}!${RESET} $*"; }
+  no()   { echo "  ${RED}✗${RESET} $*"; bad=1; }
+
+  echo "${BOLD}Proxy Quest doctor${RESET}"
+  if command -v "$ZIG" >/dev/null 2>&1; then
+    local v; v="$("$ZIG" version)"
+    if [[ "$v" == "$REQUIRED_ZIG" ]]; then ok "zig $v"; else no "zig $v found, but this course needs $REQUIRED_ZIG"; fi
+  else
+    no "zig not found (need $REQUIRED_ZIG)"
+  fi
+
+  if [[ "$MODE" == native ]]; then
+    ok "Linux host: tests run natively ($(uname -r))"
+  else
+    ok "$(uname -s) host: tests run in Docker ($IMAGE, target $TARGET)"
+    if ! command -v docker >/dev/null 2>&1; then
+      no "docker not found"
+    elif ! docker info >/dev/null 2>&1; then
+      no "docker daemon not running (start Docker Desktop)"
+    else
+      ok "docker $(docker version --format '{{.Server.Version}}' 2>/dev/null)"
+    fi
+  fi
+  if (( bad )); then echo; echo "${RED}Fix the items above first.${RESET}"; exit 1; fi
+
+  mkdir -p "$CACHE"
+  if ! "$ZIG" build-exe "$ROOT/tools/probe.zig" -target "$TARGET" -O ReleaseSafe \
+      -femit-bin="$CACHE/probe" --cache-dir "$CACHE/zig-cache" >/dev/null 2>&1; then
+    no "could not build tools/probe.zig"
+    exit 1
+  fi
+  ensure_image
+  local out
+  if [[ "$MODE" == native ]]; then
+    out="$("$CACHE/probe" 2>&1)"
+  else
+    out="$(docker run "${DOCKER_FLAGS[@]}" -v "$CACHE":/quest:ro "$IMAGE" /quest/probe 2>&1)"
+  fi
+  get() { echo "$out" | sed -n "s/^$1=//p"; }
+  ok "kernel $(get kernel) ($(get machine))"
+  if [[ "$(get io_uring)" == ok ]]; then
+    ok "io_uring_setup works (features $(get features))"
+    [[ "$(get io_uring_enter)" == SUCCESS ]] && ok "io_uring_enter works" || no "io_uring_enter failed: $(get io_uring_enter)"
+  else
+    no "io_uring_setup failed: $(get io_uring_errno)"
+    case "$(get io_uring_errno)" in
+      PERM) echo "      blocked by seccomp or sysctl kernel.io_uring_disabled";;
+      NOSYS) echo "      kernel built without io_uring";;
+    esac
+  fi
+  case "$(get o_direct)" in
+    ok) ok "O_DIRECT works on /tmp (stage 05 runs the direct-I/O tests)";;
+    *)  warn "O_DIRECT not usable on /tmp ($(get o_direct)): stage 05 will skip its O_DIRECT tests";;
+  esac
+  if [[ "$MODE" == docker ]]; then
+    local dflt
+    dflt="$(docker run --rm -v "$CACHE":/quest:ro "$IMAGE" /quest/probe 2>&1 | sed -n 's/^io_uring=//p')"
+    if [[ "$dflt" == ok ]]; then
+      ok "(info) Docker's default seccomp profile allows io_uring here; quest uses seccomp=unconfined anyway"
+    else
+      ok "(info) Docker's default seccomp profile blocks io_uring, which is why quest uses seccomp=unconfined"
+    fi
+  fi
+  echo
+  if (( bad )); then echo "${RED}Something is off; see above.${RESET}"; exit 1; fi
+  echo "${GREEN}All good.${RESET} Start with: ${BOLD}./quest test 00${RESET}"
+}
+
+# --- main --------------------------------------------------------------------
+
+usage() {
+  # The comment block at the top of this file.
+  sed -n '2,/^set -uo/p' "$0" | sed -n 's/^# \{0,1\}//p'
+}
+
+cmd="${1:-help}"
+shift || true
+case "$cmd" in
+  test)   cmd_test "$@";;
+  run)    cmd_run "$@";;
+  shell)  cmd_shell "$@";;
+  doctor) cmd_doctor "$@";;
+  help|-h|--help) usage;;
+  *) usage; exit 2;;
+esac

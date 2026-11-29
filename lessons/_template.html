@@ -1,0 +1,437 @@
+<!doctype html>
+<!--
+  ==========================================================================
+  PROXY QUEST · LESSON TEMPLATE
+  ==========================================================================
+  This file is the single source of truth for lesson markup. Copy it to
+  lessons/01-xray/NN-slug.html and fill in the content. Every component below
+  is live in this page; the comment documents its exact markup.
+
+  This file lives in lessons/, so its paths are written for the lessons/ root.
+  PATH RULES when copying into lessons/01-xray/:
+    href="assets/        ->  href="../assets/
+    href="index.html"    ->  href="../index.html"
+    href="01-xray/NN-x.html" (sidebar, breadcrumb, stage-nav)  ->  href="NN-x.html"
+    Delete the "99" sidebar item below; it exists only in this gallery page.
+    Move the is-current class and aria-current to the real stage's item.
+
+  PAGE SKELETON (required parts marked *)
+    <!doctype html>  <html lang="en">
+    <head>
+      <meta charset="utf-8">  <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>Stage NN · Title — Proxy Quest</title>
+      <link rel="stylesheet" href="assets/style.css">
+      <script src="assets/lesson.js" defer></script>
+    </head>
+    <body data-stage="01-xray/NN">   *  drives progress. Key = project-folder/stage-number.
+      <a class="skip-link" href="#main">Skip to content</a>
+      <header class="topbar">          ... component 1
+      <div class="layout">
+        <aside class="sidebar">        ... component 2 (sidebar)
+        <main id="main" class="content">
+          <article class="lesson">     *  everything below lives inside article.lesson
+            <header class="lesson-header">   ... component 3
+            <nav class="toc" data-toc>       ... component 4
+            <section class="section section--concept" id="concept">  ... component 5 (all sections)
+            ...
+          </article>
+          <nav class="stage-nav">        ... component 13 (prev / next)
+        </main>
+      </div>
+      <footer class="site-footer">
+    </body></html>
+
+  COMPONENTS
+
+  1. TOP BAR
+     <header class="topbar"><div class="topbar__inner">
+       <a class="topbar__brand" href="index.html">Proxy Quest</a>
+       <nav class="breadcrumb" aria-label="Breadcrumb"><ol>
+         <li><a href="index.html#project-01-xray">Project 1 · X-Ray</a></li>
+         <li aria-current="page">Stage NN</li>
+       </ol></nav>
+     </div></header>
+
+  2. SIDEBAR (exact markup, identical on every lesson page; only the current item changes)
+     <aside class="sidebar" aria-label="Course stages">
+       <nav aria-label="Project 1 stages">
+         <p class="sidebar__title">Project 1 · X-Ray</p>
+         <ol class="stage-list">
+           <li class="stage-item" data-stage="01-xray/00"><a href="01-xray/00-zig-catchup.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">00</span><span class="stage-name">Zig 0.16 catch-up</span></a></li>
+           ... one li per stage 00 to 08 ...
+         </ol>
+       </nav>
+     </aside>
+     Done state: JS adds class "is-done" to the li (marker turns clay with a check).
+     Current page: the li gets class "is-current" and its a gets aria-current="page".
+
+  3. LESSON HEADER
+     <header class="lesson-header">
+       <p class="stage-badge">Stage NN</p>
+       <h1>Title</h1>
+       <p class="lead">One or two sentences: what you will build and why it matters.</p>
+       <p class="lesson-meta"><span>Project 1 · X-Ray</span><span class="meta-time">~20 min</span></p>
+       <ul class="chips"><li class="chip">concept tag</li> ...</ul>
+     </header>
+
+  4. ON THIS PAGE (optional TOC)
+     <nav class="toc" data-toc aria-label="On this page"></nav>
+     Leave it empty; lesson.js fills it from every h2 inside article.lesson.
+     Hidden automatically when empty.
+
+  5. SECTION BLOCKS (use this order: Concept, Goal, Your task, Hints, Checkpoint, Stretch goal, Further reading)
+     <section class="section section--concept" id="concept"><h2>Concept</h2> ... </section>
+     <section class="section section--goal" id="goal"><h2>Goal</h2> ... </section>
+     <section class="section section--task" id="your-task"><h2>Your task</h2> ... </section>
+     <section class="section section--hints" id="hints"><h2>Hints</h2> ... </section>
+     <section class="section section--checkpoint" id="checkpoint"><h2>Checkpoint</h2> ... </section>
+     <section class="section section--stretch" id="stretch-goal"><h2>Stretch goal</h2> ... </section>
+     <section class="section section--reading" id="further-reading"><h2>Further reading</h2> ... </section>
+     Heading text must match exactly; the modifier class is for styling hooks only.
+     Use the lead paragraph in Goal, the ordered task list in Your task.
+
+  6. TASK LIST (auto-numbered)
+     <ol class="task-list"><li><p>Implement <code>fn name</code> in <code>src/x.zig</code>.</p></li> ...</ol>
+     Nest a p (not bare text) so the number sits beside it.
+
+  7. CALLOUTS (three kinds; each has a title element)
+     <aside class="callout callout--note"><p class="callout__title">Note</p><p>...</p></aside>
+     <aside class="callout callout--warning"><p class="callout__title">Gotcha</p><p>...</p></aside>
+     <aside class="callout callout--insight"><p class="callout__title">Under the hood</p><p>...</p></aside>
+
+  8. CODE BLOCK (Zig highlighting and copy button are added by lesson.js)
+     <figure class="codeblock">
+       <figcaption class="codeblock__header"><span class="codeblock__file">src/main.zig</span>
+         <button type="button" class="copy-btn">Copy</button></figcaption>
+       <pre><code class="language-zig">const std = @import("std");
+     ...</code></pre>
+     </figure>
+     Write the code as plain text (HTML-escaped: &lt; &gt; &amp;). Do not add token spans by hand.
+
+  9. TERMINAL (dark, always; $ prompt; expected output)
+     <div class="terminal" role="region" aria-label="Example terminal output">
+       <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+       <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest test 01</span></span>
+     <span class="term-line term-pass">✓ stage 01: ring fd created</span>
+     <span class="term-line term-fail">✗ stage 01: expected 8 entries</span>
+     <span class="term-line term-dim">  2 passed, 1 failed</span></code></pre>
+     </div>
+     term-pass = green check lines, term-fail = red cross lines, term-dim = muted.
+
+  10. HINTS (tiered; collapsed by default; labels exactly as below)
+     <div class="hint-stack">
+       <details class="hint" data-tier="1"><summary>Hint 1 — Nudge</summary><div class="hint__body"><p>...</p></div></details>
+       <details class="hint" data-tier="2"><summary>Hint 2 — Approach</summary><div class="hint__body"><p>...</p></div></details>
+       <details class="hint" data-tier="3"><summary>Hint 3 — Near-solution</summary><div class="hint__body"><p>...</p></div></details>
+     </div>
+
+  11. DIAGRAMS
+     Box-drawing / ASCII memory layout (monospace, panel, horizontally scrollable):
+     <pre class="diagram">
+     +--------+
+     | sq.head|
+     +--------+</pre>
+     <p class="diagram-caption">Caption.</p>
+
+     Memory strip (row of labelled cells; head/tail markers below the cell):
+     <div class="memory-strip" role="img" aria-label="Eight slots, slots 2 to 4 in use">
+       <p class="memory-strip__label">sq ring · 8 slots</p>
+       <ol class="memory-strip__cells">
+         <li class="cell"><span class="cell__index">0</span><span class="cell__value">-</span></li>
+         <li class="cell is-used"><span class="cell__index">2</span><span class="cell__value">nop</span><span class="cell__mark cell__mark--head">head</span></li>
+         <li class="cell is-used"><span class="cell__index">3</span><span class="cell__value">nop</span></li>
+         <li class="cell is-used"><span class="cell__index">4</span><span class="cell__value">nop</span><span class="cell__mark">tail</span></li>
+       </ol>
+       <div class="memory-strip__legend"><span><i class="swatch swatch--used"></i> in flight</span><span><i class="swatch"></i> free</span></div>
+     </div>
+     Mark a cell with cell__mark (tail) or cell__mark--head (head). Use is-used for occupied cells.
+     Note: cell__mark uses position absolute; leave the strip's bottom padding in place.
+
+  12. TABLE
+     <div class="table-wrap"><table class="table"><thead><tr><th>Col</th></tr></thead><tbody><tr><td>...</td></tr></tbody></table></div>
+
+  13. CHECKPOINT CARD (inside the Checkpoint section)
+     <div class="checkpoint-card">
+       <p class="checkpoint-card__label">Run the checkpoint</p>
+       <div class="checkpoint-card__command"><span class="term-prompt">$</span>./quest test NN</div>
+       <div class="checkpoint-card__passing"><p>Passing looks like:</p>
+         <div class="terminal"> ...terminal block... </div></div>
+       <div class="checkpoint-card__actions">
+         <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark stage complete</button>
+         <small>Marks this stage done on this device.</small>
+       </div>
+     </div>
+     data-mark-complete is required; lesson.js toggles it and updates the sidebar.
+
+  14. READING LIST (Further reading)
+     <ul class="reading-list">
+       <li><a href="https://man7.org/linux/man-pages/man2/io_uring_setup.2.html">io_uring_setup(2)</a>
+         <span class="reading-list__note">What the kernel returns and why.</span></li>
+     </ul>
+
+  15. PREV / NEXT (stage-nav, last thing in main.content)
+     <nav class="stage-nav" aria-label="Stage navigation">
+       <a class="stage-nav__link stage-nav__link--prev" href="NN-x.html"><span class="stage-nav__dir">← Previous</span><span class="stage-nav__title">Stage NN · Title</span></a>
+       <a class="stage-nav__link stage-nav__link--next" href="NN-x.html"><span class="stage-nav__dir">Next →</span><span class="stage-nav__title">Stage NN · Title</span></a>
+     </nav>
+     Last stage of a project: use <span class="stage-nav__link stage-nav__link--disabled" aria-disabled="true">…</span>
+     instead of the next link.
+
+  16. FOOTER
+     <footer class="site-footer"><p>Proxy Quest · <a href="index.html">Course home</a></p></footer>
+
+  INLINE / TEXT
+     <code>identifier</code> for names and paths; <strong> for emphasis; <p class="lead"> for the intro.
+     Keep h1 to one per page; sections use h2; sub-headings use h3.
+
+  DO NOT
+     - Load fonts or scripts from a CDN. Everything must work offline.
+     - Add inline styles or extra CSS for lessons; add a class to assets/style.css instead.
+  ==========================================================================
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Stage 99 · Component gallery — Proxy Quest</title>
+  <link rel="stylesheet" href="assets/style.css">
+  <script src="assets/lesson.js" defer></script>
+</head>
+<body data-stage="01-xray/99">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="index.html#project-01-xray">Project 1 · X-Ray</a></li>
+          <li aria-current="page">Stage 99</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Course stages">
+      <nav aria-label="Project 1 stages">
+        <p class="sidebar__title">Project 1 · X-Ray</p>
+        <ol class="stage-list">
+          <li class="stage-item" data-stage="01-xray/00"><a href="01-xray/00-zig-catchup.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">00</span><span class="stage-name">Zig 0.16 catch-up</span></a></li>
+          <li class="stage-item" data-stage="01-xray/01"><a href="01-xray/01-hello-ring-fd.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">01</span><span class="stage-name">Hello, ring fd</span></a></li>
+          <li class="stage-item" data-stage="01-xray/02"><a href="01-xray/02-mapping-the-rings.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">02</span><span class="stage-name">Mapping the rings</span></a></li>
+          <li class="stage-item" data-stage="01-xray/03"><a href="01-xray/03-first-light-nop.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">03</span><span class="stage-name">First light: NOP</span></a></li>
+          <li class="stage-item" data-stage="01-xray/04"><a href="01-xray/04-batching-and-pressure.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">04</span><span class="stage-name">Batching &amp; pressure</span></a></li>
+          <li class="stage-item" data-stage="01-xray/05"><a href="01-xray/05-real-io-files-nvme.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">05</span><span class="stage-name">Real I/O: files &amp; NVMe</span></a></li>
+          <li class="stage-item" data-stage="01-xray/06"><a href="01-xray/06-echo-on-the-ring.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">06</span><span class="stage-name">Echo on the ring</span></a></li>
+          <li class="stage-item" data-stage="01-xray/07"><a href="01-xray/07-first-reverse-proxy.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">07</span><span class="stage-name">The first reverse proxy</span></a></li>
+          <li class="stage-item" data-stage="01-xray/08"><a href="01-xray/08-xray-vision.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">08</span><span class="stage-name">X-Ray vision</span></a></li>
+          <li class="stage-item is-current" data-stage="01-xray/99"><a href="_template.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">99</span><span class="stage-name">Component gallery</span></a></li>
+        </ol>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">Stage 99</p>
+          <h1>Component gallery</h1>
+          <p class="lead">Placeholder lead: one or two sentences on what the learner builds in this stage and why it matters for the proxy.</p>
+          <p class="lesson-meta"><span>Project 1 · X-Ray</span><span class="meta-time">~20 min</span><span>Zig 0.16</span></p>
+          <ul class="chips">
+            <li class="chip">std.process.Init</li>
+            <li class="chip">shared memory</li>
+            <li class="chip">memory ordering</li>
+          </ul>
+        </header>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+        <section class="section section--concept" id="concept">
+          <h2>Concept</h2>
+          <p>Placeholder concept paragraph. Explain the mechanism in plain language first, then the vocabulary. Keep it under a screen; the lab is where the depth lives.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p>A neutral aside: a definition, a version delta, or a pointer to where a term is used later.</p>
+          </aside>
+
+          <p>Placeholder paragraph with <code>inline_code</code>, a <strong>key term</strong>, and a sentence that runs long enough to show how the 72ch reading measure wraps across lines.</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header">
+              <span class="codeblock__file">src/example.zig</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </figcaption>
+            <pre><code class="language-zig">const std = @import("std");
+
+/// Placeholder doc comment on a function.
+pub fn main(init: std.process.Init) !void {
+    const count: u32 = 42;
+    var total: usize = 0;
+    for (0..count) |i| {
+        total += i; // accumulate
+    }
+    if (total > 1_000 and total != 0x2A) {
+        std.debug.print("total={d} ok={}\n", .{ total, true });
+    } else {
+        return error.Unimplemented;
+    }
+}</code></pre>
+          </figure>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p>A common trap, stated once and precisely. Name the symptom the learner will see so they can recognise it.</p>
+          </aside>
+
+          <p>Placeholder paragraph introducing a diagram of the memory layout.</p>
+
+          <pre class="diagram">+-----------+      +-----------+
+| sq.head   |----->| entry 0   |
++-----------+      +-----------+
+| sq.tail   |      | entry 1   |
++-----------+      +-----------+
+| sq.mask   |      | entry 2   |
++-----------+      +-----------+</pre>
+          <p class="diagram-caption">Figure 1. Placeholder caption for the diagram above.</p>
+
+          <div class="memory-strip" role="img" aria-label="Eight ring slots; slots 2 to 4 hold submitted entries, head at slot 2, tail at slot 5">
+            <p class="memory-strip__label">sq ring · 8 slots</p>
+            <ol class="memory-strip__cells">
+              <li class="cell"><span class="cell__index">0</span><span class="cell__value">·</span></li>
+              <li class="cell"><span class="cell__index">1</span><span class="cell__value">·</span></li>
+              <li class="cell is-used"><span class="cell__index">2</span><span class="cell__value">nop</span><span class="cell__mark cell__mark--head">head</span></li>
+              <li class="cell is-used"><span class="cell__index">3</span><span class="cell__value">nop</span></li>
+              <li class="cell is-used"><span class="cell__index">4</span><span class="cell__value">read</span></li>
+              <li class="cell"><span class="cell__index">5</span><span class="cell__value">·</span><span class="cell__mark">tail</span></li>
+              <li class="cell"><span class="cell__index">6</span><span class="cell__value">·</span></li>
+              <li class="cell"><span class="cell__index">7</span><span class="cell__value">·</span></li>
+            </ol>
+            <div class="memory-strip__legend">
+              <span><i class="swatch swatch--used"></i> submitted, not reaped</span>
+              <span><i class="swatch"></i> free</span>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>Field</th><th>Offset</th><th>Meaning</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>head</code></td><td>0x00</td><td>Consumer index, free-running u32</td></tr>
+                <tr><td><code>tail</code></td><td>0x04</td><td>Producer index, free-running u32</td></tr>
+                <tr><td><code>mask</code></td><td>0x08</td><td>Entries minus one</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="section section--goal" id="goal">
+          <h2>Goal</h2>
+          <p class="lead">Placeholder goal statement: the observable outcome, in one sentence.</p>
+          <p>A short follow-up paragraph that scopes the stage: what is in, what is deliberately out.</p>
+        </section>
+
+        <section class="section section--task" id="your-task">
+          <h2>Your task</h2>
+          <ol class="task-list">
+            <li><p>Implement <code>fn placeholder</code> in <code>projects/01-xray/src/example.zig</code>.</p></li>
+            <li><p>Return <code>error.Unimplemented</code> from the stub until the checkpoint passes.</p></li>
+            <li><p>Keep the test file untouched; the checkpoint is the spec.</p></li>
+          </ol>
+        </section>
+
+        <section class="section section--hints" id="hints">
+          <h2>Hints</h2>
+          <p>Open them in order. Each one is more specific than the last.</p>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge</summary>
+              <div class="hint__body">
+                <p>A one-line pointer toward the right question, without naming the function.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach</summary>
+              <div class="hint__body">
+                <p>The approach in words: which fields to read, in what order, and what to check first.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution</summary>
+              <div class="hint__body">
+                <p>Nearly the full answer, with the one line left for the learner to type.</p>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section section--checkpoint" id="checkpoint">
+          <h2>Checkpoint</h2>
+          <div class="checkpoint-card">
+            <p class="checkpoint-card__label">Run the checkpoint</p>
+            <div class="checkpoint-card__command"><span class="term-prompt">$</span>./quest test 99</div>
+            <div class="checkpoint-card__passing">
+              <p>Passing looks like:</p>
+              <div class="terminal" role="region" aria-label="Example terminal output">
+                <div class="terminal__bar">
+                  <span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span>
+                  <span class="terminal__title">zsh</span>
+                </div>
+                <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest test 99</span></span>
+<span class="term-line term-pass">✓ 99.1 placeholder setup returns a value</span>
+<span class="term-line term-pass">✓ 99.2 placeholder edge case</span>
+<span class="term-line term-fail">✗ 99.3 placeholder failure, expected 8 got 7</span>
+<span class="term-line term-dim">  2 passed, 1 failed</span></code></pre>
+              </div>
+            </div>
+            <div class="checkpoint-card__actions">
+              <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark stage complete</button>
+              <small>Saved on this device only.</small>
+            </div>
+          </div>
+        </section>
+
+        <section class="section section--stretch" id="stretch-goal">
+          <h2>Stretch goal</h2>
+          <p>Optional extension for learners who finished early. Describe the goal and the constraint, not the solution.</p>
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p>A deeper explanation of what the kernel or CPU is doing that makes the result make sense.</p>
+          </aside>
+        </section>
+
+        <section class="section section--reading" id="further-reading">
+          <h2>Further reading</h2>
+          <ul class="reading-list">
+            <li><a href="https://man7.org/linux/man-pages/man2/io_uring_setup.2.html">io_uring_setup(2)</a>
+              <span class="reading-list__note">The syscall that creates the ring; read it for the params struct.</span></li>
+            <li><a href="https://kernel.dk/io_uring.pdf">Efficient IO with io_uring</a>
+              <span class="reading-list__note">Jens Axboe's original design paper.</span></li>
+          </ul>
+        </section>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Stage navigation">
+        <a class="stage-nav__link stage-nav__link--prev" href="01-xray/08-xray-vision.html">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">Stage 08 · X-Ray vision</span>
+        </a>
+        <span class="stage-nav__link stage-nav__link--disabled" aria-disabled="true">
+          <span class="stage-nav__dir">Next</span>
+          <span class="stage-nav__title">Project 2 · Gremlin (coming soon)</span>
+        </span>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="index.html">Course home</a></p>
+  </footer>
+</body>
+</html>

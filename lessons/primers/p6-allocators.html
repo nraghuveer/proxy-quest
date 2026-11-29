@@ -1,0 +1,855 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>P6 · Allocators in depth — Proxy Quest</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/lesson.js" defer></script>
+</head>
+<body data-stage="primers/p6">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="../index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="../index.html">Zig Primers</a></li>
+          <li aria-current="page">P6</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Course stages">
+      <nav aria-label="Zig primers">
+        <p class="sidebar__title">ZIG PRIMERS</p>
+        <ol class="stage-list">
+          <li class="stage-item" data-stage="primers/p1"><a href="p1-interfaces.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P1</span><span class="stage-name">Interfaces</span></a></li>
+          <li class="stage-item" data-stage="primers/p2"><a href="p2-errors.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P2</span><span class="stage-name">Errors in depth</span></a></li>
+          <li class="stage-item" data-stage="primers/p3"><a href="p3-pointers-layout.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P3</span><span class="stage-name">Pointers &amp; layout</span></a></li>
+          <li class="stage-item" data-stage="primers/p4"><a href="p4-atomics.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P4</span><span class="stage-name">Atomics &amp; memory model</span></a></li>
+          <li class="stage-item" data-stage="primers/p5"><a href="p5-comptime.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P5</span><span class="stage-name">comptime &amp; generics</span></a></li>
+          <li class="stage-item is-current" data-stage="primers/p6"><a href="p6-allocators.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P6</span><span class="stage-name">Allocators</span></a></li>
+          <li class="stage-item" data-stage="primers/p7"><a href="p7-async-io.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P7</span><span class="stage-name">Async I/O (std.Io)</span></a></li>
+          <li class="stage-item" data-stage="primers/p8"><a href="p8-packed-bits.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P8</span><span class="stage-name">Packed structs &amp; bits</span></a></li>
+        </ol>
+        <p><a href="../01-xray/00-zig-catchup.html">← Back to Project 1 · X-Ray</a></p>
+        <p><a href="../index.html">Course home</a></p>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">PRIMER P6</p>
+          <h1>Allocators in depth</h1>
+          <p class="lead">Zig has no hidden heap. Every function that allocates takes an <code>Allocator</code>, and every allocation has an owner who frees it. You have already met this in stage 00: <code>parsePorts(gpa, csv)</code> builds an unmanaged <code>ArrayList</code>, uses <code>errdefer</code> to clean up on failure, and returns <code>toOwnedSlice(gpa)</code>. The tests use <code>std.testing.allocator</code>, so a missing <code>errdefer</code> shows up as a leak.</p>
+          <p class="lesson-meta"><span>Zig Primers · P6</span><span class="meta-time">~22 min</span></p>
+          <ul class="chips">
+            <li class="chip">std.mem.Allocator vtable</li>
+            <li class="chip">DebugAllocator and leak checks</li>
+            <li class="chip">arenas and fixed buffers</li>
+            <li class="chip">std.mem.Alignment</li>
+            <li class="chip">mmap'd regions</li>
+            <li class="chip">writing your own allocator</li>
+          </ul>
+          <p class="lesson-meta"><span>Used in:</span>
+            <a href="../01-xray/00-zig-catchup.html">Stage 00 · Zig 0.16 catch-up</a>,
+            <a href="../01-xray/02-mapping-the-rings.html">Stage 02 · Mapping the rings</a>,
+            <a href="../01-xray/05-real-io-files-nvme.html">Stage 05 · Real I/O: files &amp; NVMe</a>,
+            <a href="../01-xray/06-echo-on-the-ring.html">Stage 06 · Echo on the ring</a>,
+            <a href="../01-xray/07-first-reverse-proxy.html">Stage 07 · The first reverse proxy</a>,
+            <a href="../01-xray/08-xray-vision.html">Stage 08 · X-Ray vision</a>
+          </p>
+        </header>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+        <p>This primer opens the box: what an <code>Allocator</code> actually is (two words and four function pointers), which allocators std ships in 0.16 and when to use each, how alignment works (you need 4096-byte buffers for O_DIRECT in stage 05), why the mmap'd ring regions in stage 02 are <em>not</em> allocator memory, and how to write your own allocator in about 40 lines.</p>
+
+        <section class="section section--goal" id="tldr">
+          <h2>TL;DR</h2>
+          <ul>
+            <li><code>std.mem.Allocator</code> is <code>{ ptr: *anyopaque, vtable: *const VTable }</code>. The vtable has exactly four entries in 0.16: <strong><code>alloc</code>, <code>resize</code>, <code>remap</code>, <code>free</code></strong>, each taking a <code>std.mem.Alignment</code> and a return address.</li>
+            <li><code>GeneralPurposeAllocator</code> is gone. Its successor is <strong><code>std.heap.DebugAllocator(config)</code></strong> (leak checks, double-free detection). For release builds there is <code>std.heap.smp_allocator</code>. Juicy main picks for you: <code>init.gpa</code> is a DebugAllocator in Debug builds, and <code>init.arena</code> is an <code>ArenaAllocator</code> over <code>page_allocator</code> for process-lifetime data.</li>
+            <li><code>ArenaAllocator</code> means "free everything at once". <code>FixedBufferAllocator</code> is a bump allocator over a buffer you own. <code>page_allocator</code> is one mmap per allocation. <code>std.testing.allocator</code> fails your test on leaks.</li>
+            <li><code>alignedAlloc(T, alignment, n)</code> takes a <strong>comptime <code>?std.mem.Alignment</code></strong>, for example <code>gpa.alignedAlloc(u8, .fromByteUnits(4096), len)</code>. The alignment is part of the returned slice type, and <code>free</code> reads it back from there.</li>
+            <li>Memory from <code>mmap</code> (the ring regions, typed <code>[]align(std.heap.page_size_min) u8</code>) is a <em>region</em>, not an allocation. Release it with <code>munmap</code>, never with <code>allocator.free</code>.</li>
+          </ul>
+        </section>
+
+        <section class="section section--concept" id="the-interface-two-words-and-four-functions">
+          <h2>The interface: two words and four functions</h2>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/zig/std/mem/Allocator.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/zig/std/mem/Allocator.zig (0.16.0, doc comments trimmed)
+ptr: *anyopaque,
+vtable: *const VTable,
+
+pub const VTable = struct {
+    alloc:  *const fn (*anyopaque, len: usize, alignment: Alignment, ret_addr: usize) ?[*]u8,
+    resize: *const fn (*anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) bool,
+    remap:  *const fn (*anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) ?[*]u8,
+    free:   *const fn (*anyopaque, memory: []u8, alignment: Alignment, ret_addr: usize) void,
+};</code></pre>
+          </figure>
+
+          <p>The test in <code>examples/p6_allocators_test.zig</code> pins this down, so if a future Zig changes the vtable, the test breaks first:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p6_allocators_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p6_allocators_test.zig (excerpt)
+test "Allocator is {ptr, vtable} and the vtable has four entries" {
+    try testing.expectEqual(2 * @sizeOf(usize), @sizeOf(Allocator));
+    const names = comptime blk: {
+        const fields = @typeInfo(Allocator.VTable).@"struct".fields;
+        var out: [fields.len][]const u8 = undefined;
+        for (fields, &amp;out) |f, *o| o.* = f.name;
+        break :blk out;
+    };
+    try testing.expectEqual(4, names.len);
+    inline for (.{ "alloc", "resize", "remap", "free" }, names) |want, got|
+        try testing.expectEqualStrings(want, got);
+}</code></pre>
+          </figure>
+
+          <p>What each entry promises, paraphrasing the doc comments:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>Entry</th><th>Contract</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>alloc</code></td><td>Return <code>len</code> bytes at <code>alignment</code>, or <code>null</code> (which becomes <code>error.OutOfMemory</code> one layer up).</td></tr>
+                <tr><td><code>resize</code></td><td>Grow or shrink <strong>in place</strong>. <code>true</code> means the same address now has <code>new_len</code> bytes. <code>false</code> means "can't without moving".</td></tr>
+                <tr><td><code>remap</code></td><td>Grow or shrink, <strong>moving allowed</strong>. Non-null means done (maybe at a new address). <code>null</code> means "the best I could do is alloc+copy+free, so you do it": the caller copies more efficiently. Added in 0.14.</td></tr>
+                <tr><td><code>free</code></td><td>Release. <code>memory.len</code> and <code>alignment</code> <strong>must match</strong> what the allocation was made with.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>The bytes-only vtable is wrapped by typed, friendly methods on <code>Allocator</code>: <code>create(T)</code> and <code>destroy(ptr)</code>, <code>alloc(T, n)</code> and <code>free(slice)</code>, <code>alignedAlloc</code>, <code>realloc</code>, <code>dupe</code>, <code>resize</code>, <code>remap</code>. Two details of <code>free</code> worth knowing:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/zig/std/mem/Allocator.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/zig/std/mem/Allocator.zig (0.16.0)
+pub fn free(self: Allocator, memory: anytype) void {
+    const slice_info = @typeInfo(@TypeOf(memory)).pointer;
+    comptime assert(slice_info.size == .slice);
+    const bytes: []u8 = @ptrCast(@constCast(mem.absorbSentinel(memory)));
+    if (bytes.len == 0) return;
+    @memset(bytes, undefined);
+    self.rawFree(bytes, .fromByteUnits(slice_info.alignment orelse @alignOf(slice_info.child)), @returnAddress());
+}</code></pre>
+          </figure>
+
+          <ol>
+            <li>The <strong>alignment comes from the slice's type</strong>. If you allocate with <code>alignedAlloc(u8, .fromByteUnits(4096), n)</code> and then <code>@alignCast</code> or coerce the result down to a plain <code>[]u8</code> before freeing, <code>free</code> passes the wrong alignment. That is illegal behaviour. DebugAllocator catches it and logs "Allocation alignment 4096 does not match free alignment 1".</li>
+            <li><code>@memset(bytes, undefined)</code>: in safe builds freed memory is filled with <code>0xAA</code>, so a use-after-free reads obvious garbage instead of plausible stale data.</li>
+          </ol>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><code>Allocator</code> and <code>std.Io</code> (see the std.Io primer) are the same pattern: a context pointer plus a vtable, passed explicitly, with the implementation chosen once by the application. Once you can read one, you can read the other. Writing your own of either is "fill in the vtable".</p>
+          </aside>
+        </section>
+
+        <section class="section section--concept" id="the-allocators-std-ships-0-16">
+          <h2>The allocators std ships (0.16)</h2>
+
+          <pre class="diagram">                         ┌─────────────────────────┐
+  your code ──Allocator──▶ DebugAllocator / smp /   │  general purpose: any size, any order
+                         │ c_allocator             │
+                         └────────────┬────────────┘
+                                      │ backs
+  ┌──────────────────┐   ┌────────────▼────────────┐   ┌───────────────────────────┐
+  │ ArenaAllocator   │──▶│ page_allocator          │◀──│ (DebugAllocator's pages)  │
+  │ free all at once │   │ mmap/munmap per request │   └───────────────────────────┘
+  └──────────────────┘   └─────────────────────────┘
+  ┌──────────────────┐   ┌─────────────────────────┐
+  │ FixedBufferAlloc │   │ StackFallbackAllocator  │   no OS at all / try the stack first
+  │ bump in a buffer │   │ (stackFallback(N, a))   │
+  └──────────────────┘   └─────────────────────────┘</pre>
+
+          <h3><code>DebugAllocator</code>: the one you want while developing</h3>
+
+          <p><code>std.heap.DebugAllocator(config)</code> replaced <code>GeneralPurposeAllocator</code> (renamed in 0.14, and in 0.16 the old name no longer exists). It records stack traces per allocation and detects leaks, double frees, and wrong-size or wrong-alignment frees. Configuration lives in <code>std.heap.DebugAllocatorConfig</code>: <code>stack_trace_frames</code>, <code>enable_memory_limit</code>, <code>safety</code>, <code>thread_safe</code>, <code>never_unmap</code>, <code>retain_metadata</code>, <code>verbose_log</code>, and a few more.</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p6_allocators_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p6_allocators_test.zig (excerpt)
+test "DebugAllocator by hand: deinit reports .ok or .leak" {
+    var debug: std.heap.DebugAllocator(.{}) = .init;
+    const gpa = debug.allocator();
+    const p = try gpa.create(u64);
+    gpa.destroy(p);
+    try testing.expectEqual(std.heap.Check.ok, debug.deinit());
+}</code></pre>
+          </figure>
+
+          <h3><code>std.testing.allocator</code>: leak detection in every test</h3>
+
+          <p><code>std.testing.allocator</code> is a DebugAllocator with 10-frame stack traces. After each test the runner checks it for leaks. This is the function from the example file:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p6_allocators_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p6_allocators_test.zig (excerpt)
+/// Caller owns the result. Note the errdefer: without it, a failed second
+/// allocation would leak the first.
+fn joinWords(gpa: Allocator, a: []const u8, b: []const u8) ![]u8 {
+    const tmp = try gpa.alloc(u8, a.len + 1);
+    errdefer gpa.free(tmp);
+    @memcpy(tmp[0..a.len], a);
+    tmp[a.len] = ' ';
+    const out = try gpa.alloc(u8, a.len + 1 + b.len);
+    @memcpy(out[0 .. a.len + 1], tmp);
+    @memcpy(out[a.len + 1 ..], b);
+    gpa.free(tmp);
+    return out;
+}
+
+test "testing.allocator: free what you allocate" {
+    const s = try joinWords(testing.allocator, "proxy", "quest");
+    defer testing.allocator.free(s); // delete this line and the test fails with a leak report
+    try testing.expectEqualStrings("proxy quest", s);
+}</code></pre>
+          </figure>
+
+          <p>The happy path never exercises the <code>errdefer</code>. <code>std.testing.checkAllAllocationFailures</code> does: it runs your function once to count allocations, then once more per allocation with that allocation forced to fail, checking for leaks each time:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p6_allocators_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p6_allocators_test.zig (excerpt)
+fn joinWordsTest(gpa: Allocator) !void {
+    const s = try joinWords(gpa, "ring", "fd");
+    gpa.free(s);
+}
+
+test "checkAllAllocationFailures: make every allocation fail, one at a time" {
+    // Runs joinWordsTest once per allocation, failing the Nth one, and
+    // reports a leak if any error path forgets to clean up.
+    try testing.checkAllAllocationFailures(testing.allocator, joinWordsTest, .{});
+}</code></pre>
+          </figure>
+
+          <p>Delete the <code>errdefer</code> line and the test fails, pointing at the allocation that leaked:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">text</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">[DebugAllocator] (err): memory address 0x104a00000 leaked:
+.../leak.zig:36:30: 0x104880af3 in joinWords (test)
+.../leak.zig:50:28: 0x104880e33 in joinWordsTest (test)
+...
+FAIL (MemoryLeakDetected)</code></pre>
+          </figure>
+
+          <p>That is exactly the stage 00 gotcha ("a missing <code>errdefer</code> shows up as a leak"), and <code>checkAllAllocationFailures</code> is how you prove your error paths without waiting for a real OOM.</p>
+
+          <h3><code>init.gpa</code> and <code>init.arena</code> from juicy main</h3>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/zig/std/start.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/zig/std/start.zig (0.16.0, callMain, trimmed)
+const gpa = if (use_debug_allocator)
+    debug_allocator.allocator()
+else if (builtin.link_libc)
+    std.heap.c_allocator
+else if (is_wasm)
+    std.heap.wasm_allocator
+else if (!builtin.single_threaded)
+    std.heap.smp_allocator
+else
+    comptime unreachable;
+
+defer if (use_debug_allocator) {
+    _ = debug_allocator.deinit(); // Leaks do not affect return code.
+};
+
+const arena_backing_allocator = if (is_wasm) gpa else std.heap.page_allocator;
+var arena_allocator = std.heap.ArenaAllocator.init(arena_backing_allocator);
+defer arena_allocator.deinit();</code></pre>
+          </figure>
+
+          <p><code>use_debug_allocator</code> is true in Debug builds (and in ReleaseSafe without libc). So <code>init.gpa</code> reports leaks to stderr when <code>main</code> returns, though the exit code is not affected. Use the two like this:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p6_juicy_main.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p6_juicy_main.zig
+// p6_juicy_main.zig: the two allocators juicy main gives you.
+// Run: zig run p6_juicy_main.zig -- alpha beta gamma
+const std = @import("std");
+
+pub fn main(init: std.process.Init) !void {
+    // init.arena: lives as long as the process. Never free; perfect for argv,
+    // config, anything you parse once at startup.
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+
+    // init.gpa: a general-purpose allocator. In Debug builds it is a
+    // DebugAllocator, so leaks are reported when main returns.
+    const gpa = init.gpa;
+    var upper: std.ArrayList(u8) = .empty;
+    defer upper.deinit(gpa);
+    for (args[1..]) |a| {
+        for (a) |c| try upper.append(gpa, std.ascii.toUpper(c));
+        try upper.append(gpa, ' ');
+    }
+
+    var buf: [256]u8 = undefined;
+    var out: std.Io.File.Writer = .init(.stdout(), init.io, &amp;buf);
+    try out.interface.print("{d} args -&gt; {s}\n", .{ args.len - 1, upper.items });
+    try out.interface.flush();
+}</code></pre>
+          </figure>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">text</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">$ zig run p6_juicy_main.zig -- alpha beta gamma
+3 args -&gt; ALPHA BETA GAMMA</code></pre>
+          </figure>
+
+          <p>Remove <code>defer upper.deinit(gpa);</code> and the program still prints the same line, followed by <code>error(DebugAllocator): memory address 0x... leaked:</code> and a stack trace into <code>array_list.zig</code>. That is the same <code>main.zig</code> pattern the <code>xray</code> CLI uses: args from the arena, everything with a real lifetime from <code>init.gpa</code>.</p>
+
+          <h3><code>ArenaAllocator</code>: many allocations, one free</h3>
+
+          <p>An arena grabs big chunks from a child allocator and bumps through them. <code>free</code> of an individual allocation only reclaims it if it was the most recent one. Everything else waits for <code>deinit</code> or <code>reset</code>. The 0.16 doc comment adds that the arena is thread-safe when its child allocator is.</p>
+
+          <p>The proxy-shaped use is <strong>per-request scratch memory</strong>. Allocate freely while handling one request, then reset, keeping the capacity so the next request does not touch the backing allocator at all:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p6_allocators_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p6_allocators_test.zig (excerpt)
+test "arena: per-request scratch memory with retain_capacity" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    for (0..100) |req| {
+        // Everything a "request" needs, allocated without individual frees.
+        const a = arena.allocator();
+        const header = try std.fmt.allocPrint(a, "GET /item/{d} HTTP/1.1", .{req});
+        const body = try a.alloc(u8, 1024);
+        @memset(body, 'x');
+        try testing.expect(header.len &gt; 0);
+        // Throw it all away, but keep the memory for the next request.
+        _ = arena.reset(.retain_capacity);
+    }
+    try testing.expect(arena.queryCapacity() &gt;= 1024);
+}</code></pre>
+          </figure>
+
+          <p><code>reset</code> takes a <code>ResetMode</code>: <code>.free_all</code>, <code>.retain_capacity</code>, or <code>.retain_with_limit = n</code>. It returns <code>false</code> if pre-heating failed, which is harmless: the arena still works.</p>
+
+          <h3><code>FixedBufferAllocator</code>: no OS at all</h3>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p6_allocators_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p6_allocators_test.zig (excerpt)
+test "FixedBufferAllocator: no heap at all" {
+    var backing: [256]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&amp;backing);
+    const a = fba.allocator();
+
+    const x = try a.alloc(u8, 100);
+    const y = try a.alloc(u8, 100);
+    try testing.expectError(error.OutOfMemory, a.alloc(u8, 100));
+
+    a.free(y); // y was the last allocation: its bytes really come back
+    try testing.expectEqual(@as(usize, 100), fba.end_index);
+    a.free(x); // ...and so does x now
+    try testing.expectEqual(@as(usize, 0), fba.end_index);
+
+    const z = try a.alloc(u8, 200);
+    try testing.expect(fba.ownsSlice(z));
+    fba.reset();
+}</code></pre>
+          </figure>
+
+          <p>Use it for bounded scratch space on the stack, in tests that must not touch the heap, or in hot loops where you know the maximum size. <code>std.heap.stackFallback(N, fallback)</code> is the "try a stack buffer first, else use the real allocator" combination.</p>
+
+          <h3><code>page_allocator</code>: the OS, directly</h3>
+
+          <p>Every <code>alloc</code> is an <code>mmap</code> and every <code>free</code> is a <code>munmap</code>, rounded up to whole pages. That is slow for small objects and wasteful too (a 1-byte allocation takes a page). It is ideal as the <strong>backing</strong> allocator for an arena, or for a few huge buffers.</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p6_allocators_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p6_allocators_test.zig (excerpt)
+test "page_allocator hands out whole pages" {
+    const pa = std.heap.page_allocator;
+    const page = try pa.alloc(u8, 1);
+    defer pa.free(page);
+    try testing.expect(std.mem.isAligned(@intFromPtr(page.ptr), std.heap.pageSize()));
+}</code></pre>
+          </figure>
+
+          <p>Which one where, in Project 1:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>Need</th><th>Allocator</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>argv, config parsed once</td><td><code>init.arena</code></td></tr>
+                <tr><td><code>parsePorts</code> result, <code>EchoServer.conns</code>/<code>bufs</code>/<code>free_slots</code>, <code>Stats.pending</code></td><td>the <code>gpa</code> you are handed (<code>init.gpa</code> in <code>main</code>, <code>testing.allocator</code> in tests)</td></tr>
+                <tr><td>one TUI frame's temporary strings (stage 08)</td><td>an arena reset each frame, or a <code>FixedBufferAllocator</code> over a stack buffer</td></tr>
+                <tr><td>O_DIRECT read buffers (stage 05)</td><td><code>gpa.alignedAlloc(u8, .fromByteUnits(4096), len)</code></td></tr>
+                <tr><td>SQ ring, CQ ring, SQE array (stage 02)</td><td><strong>none</strong>: <code>mmap</code> regions owned by the kernel mapping</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="section section--concept" id="alignment-std-mem-alignment-and-o-direct">
+          <h2>Alignment: <code>std.mem.Alignment</code> and O_DIRECT</h2>
+
+          <p>With <code>O_DIRECT</code>, the kernel DMAs straight into your buffer, bypassing the page cache. The buffer address, the length, and the file offset generally have to be multiples of the device's logical block size (commonly 512 or 4096 bytes). Stage 05 uses 4096 to be safe, and its test deliberately offsets a buffer by one byte to show the <code>EINVAL</code>.</p>
+
+          <p>In 0.16, alignment is a type of its own: <code>std.mem.Alignment</code>, a non-exhaustive <code>enum</code> holding <strong>log2 of the byte alignment</strong>. Only <code>.@"1"</code> through <code>.@"64"</code> have names. Bigger alignments are unnamed values, so you write <code>.fromByteUnits(4096)</code>, which is the integer 12.</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p6_allocators_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p6_allocators_test.zig (excerpt)
+const direct_alignment = 4096;
+
+test "alignedAlloc with a std.mem.Alignment" {
+    const gpa = testing.allocator;
+    const buf = try gpa.alignedAlloc(u8, .fromByteUnits(direct_alignment), 64 * 1024);
+    defer gpa.free(buf); // free() reads the alignment back out of the slice type
+    try testing.expect(@TypeOf(buf) == []align(direct_alignment) u8);
+    try testing.expect(std.mem.isAligned(@intFromPtr(buf.ptr), direct_alignment));
+
+    // Alignment is a log2 enum, so it is tiny and easy to reason about.
+    const a: Alignment = .fromByteUnits(4096);
+    try testing.expectEqual(@as(usize, 12), @intFromEnum(a));
+    try testing.expectEqual(@as(usize, 8192), a.forward(4097));
+    try testing.expect(a.check(0x10000));
+    try testing.expect(Alignment.of(u64).compare(.lt, a));
+}</code></pre>
+          </figure>
+
+          <p>The 0.16 signature:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/zig/std/mem/Allocator.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/zig/std/mem/Allocator.zig (0.16.0)
+pub fn alignedAlloc(
+    self: Allocator,
+    comptime T: type,
+    /// null means naturally aligned
+    comptime alignment: ?Alignment,
+    n: usize,
+) Error![]align(if (alignment) |a| a.toByteUnits() else @alignOf(T)) T</code></pre>
+          </figure>
+
+          <p>The alignment is <strong>comptime</strong>, because it ends up in the return <em>type</em>. That is what lets stage 05 declare <code>fn allocAligned(gpa, len) Allocator.Error![]align(direct_alignment) u8</code>, so the compiler carries the 4096 guarantee to every caller. Useful <code>Alignment</code> methods: <code>.of(T)</code>, <code>.fromByteUnits(n)</code>, <code>.toByteUnits()</code>, <code>.forward(addr)</code>, <code>.backward(addr)</code>, <code>.check(addr)</code>, <code>.compare(op, other)</code>, <code>.max</code>, <code>.min</code>.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p>Older code passes alignment as a plain integer (<code>alignedAlloc(u8, 4096, n)</code>). In 0.16 that is a type error: write <code>.fromByteUnits(4096)</code>. (There is no <code>.@"4096"</code> tag. The named tags stop at <code>.@"64"</code>.)</p>
+          </aside>
+        </section>
+
+        <section class="section section--concept" id="regions-memory-you-map-not-memory-you-allocate">
+          <h2>Regions: memory you map, not memory you allocate</h2>
+
+          <p>In stage 02 you map three areas of the ring fd: the SQ ring, the CQ ring, and the SQE array. Their type in <code>sys.zig</code> is:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">projects/01-xray/src/sys.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// projects/01-xray/src/sys.zig
+pub const Region = []align(std.heap.page_size_min) u8;</code></pre>
+          </figure>
+
+          <p>That is exactly the return type of <code>std.posix.mmap</code>, and the parameter type of <code>std.posix.munmap</code>. The alignment in the type records a fact: mmap always returns page-aligned memory.</p>
+
+          <p>A region is not an allocation:</p>
+
+          <ul>
+            <li>Nobody's <code>alloc</code> produced it, so no allocator can <code>free</code> it. Use <code>munmap</code>.</li>
+            <li>For the ring regions, the memory is <strong>shared with the kernel</strong>. The bytes at <code>sq_off.tail</code> change under you, which is why you read them with atomics (stage 03).</li>
+            <li>Its lifetime is tied to the mapping (and, for the ring, to the fd), not to any allocator's <code>deinit</code>.</li>
+          </ul>
+
+          <p>You <em>can</em> build an allocator on top of a region, though. That is how you would carve registered buffers out of one big hugepage mapping in Project 4. Next section.</p>
+        </section>
+
+        <section class="section section--concept" id="writing-your-own-allocator">
+          <h2>Writing your own allocator</h2>
+
+          <h3>A counting wrapper</h3>
+
+          <p>The simplest custom allocator forwards to a child and observes. It is handy for "how many bytes does a proxy session really cost?" questions:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p6_allocators_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p6_allocators_test.zig (excerpt)
+const CountingAllocator = struct {
+    child: Allocator,
+    live_bytes: usize = 0,
+    peak_bytes: usize = 0,
+    allocs: usize = 0,
+    frees: usize = 0,
+
+    pub fn allocator(self: *CountingAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &amp;.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn grow(self: *CountingAllocator, old: usize, new: usize) void {
+        self.live_bytes = self.live_bytes - old + new;
+        self.peak_bytes = @max(self.peak_bytes, self.live_bytes);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(len, alignment, ra) orelse return null;
+        self.allocs += 1;
+        self.grow(0, len);
+        return p;
+    }
+    fn resize(ctx: *anyopaque, mem: []u8, alignment: Alignment, new_len: usize, ra: usize) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(mem, alignment, new_len, ra)) return false;
+        self.grow(mem.len, new_len);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, mem: []u8, alignment: Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(mem, alignment, new_len, ra) orelse return null;
+        self.grow(mem.len, new_len);
+        return p;
+    }
+    fn free(ctx: *anyopaque, mem: []u8, alignment: Alignment, ra: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(mem, alignment, ra);
+        self.frees += 1;
+        self.live_bytes -= mem.len;
+    }
+};</code></pre>
+          </figure>
+
+          <p>Three idioms to notice:</p>
+
+          <ol>
+            <li><code>&amp;.{ .alloc = alloc, ... }</code> takes the address of a <strong>comptime-known</strong> anonymous struct, so the vtable lives in static memory. There is no lifetime to manage.</li>
+            <li><code>@ptrCast(@alignCast(ctx))</code> recovers the concrete <code>*Self</code> from <code>*anyopaque</code>.</li>
+            <li>Forward through <code>child.rawAlloc</code>/<code>rawResize</code>/<code>rawRemap</code>/<code>rawFree</code> (the thin vtable callers), not <code>child.alloc</code>, so the alignment and <code>ret_addr</code> pass through untouched. DebugAllocator's stack traces then point at <em>your</em> caller, not at the wrapper.</li>
+          </ol>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p6_allocators_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p6_allocators_test.zig (excerpt)
+test "CountingAllocator wraps any allocator" {
+    var counting: CountingAllocator = .{ .child = testing.allocator };
+    const a = counting.allocator();
+
+    var list: std.ArrayList(u32) = .empty;
+    for (0..1000) |i| try list.append(a, @intCast(i));
+    try testing.expect(counting.peak_bytes &gt;= 1000 * @sizeOf(u32));
+    list.deinit(a);
+
+    try testing.expectEqual(@as(usize, 0), counting.live_bytes);
+    try testing.expectEqual(counting.allocs, counting.frees);
+}</code></pre>
+          </figure>
+
+          <h3>A bump allocator over an mmap'd region</h3>
+
+          <p>Now an allocator that owns no memory of its own, only an offset into a region:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p6_allocators_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p6_allocators_test.zig (excerpt)
+/// The same shape as the course's `sys.Region`.
+const Region = []align(std.heap.page_size_min) u8;
+
+const RegionBump = struct {
+    region: Region,
+    end: usize = 0,
+
+    pub fn allocator(self: *RegionBump) Allocator {
+        return .{ .ptr = self, .vtable = &amp;.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn isLast(self: *RegionBump, mem: []u8) bool {
+        return mem.ptr + mem.len == self.region.ptr + self.end;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
+        _ = ra;
+        const self: *RegionBump = @ptrCast(@alignCast(ctx));
+        const base = @intFromPtr(self.region.ptr);
+        const start = alignment.forward(base + self.end) - base;
+        if (start + len &gt; self.region.len) return null;
+        self.end = start + len;
+        return self.region.ptr + start;
+    }
+    fn resize(ctx: *anyopaque, mem: []u8, alignment: Alignment, new_len: usize, ra: usize) bool {
+        _ = alignment;
+        _ = ra;
+        const self: *RegionBump = @ptrCast(@alignCast(ctx));
+        if (!self.isLast(mem)) return new_len &lt;= mem.len; // shrink in place is always fine
+        const start = @intFromPtr(mem.ptr) - @intFromPtr(self.region.ptr);
+        if (start + new_len &gt; self.region.len) return false;
+        self.end = start + new_len;
+        return true;
+    }
+    fn remap(ctx: *anyopaque, mem: []u8, alignment: Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        return if (resize(ctx, mem, alignment, new_len, ra)) mem.ptr else null;
+    }
+    fn free(ctx: *anyopaque, mem: []u8, alignment: Alignment, ra: usize) void {
+        _ = alignment;
+        _ = ra;
+        const self: *RegionBump = @ptrCast(@alignCast(ctx));
+        if (self.isLast(mem)) self.end -= mem.len; // only the top of the stack comes back
+    }
+};</code></pre>
+          </figure>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p6_allocators_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p6_allocators_test.zig (excerpt)
+test "RegionBump: an allocator over mmap'd pages" {
+    const len = 4 * std.heap.pageSize();
+    const region: Region = try std.posix.mmap(
+        null,
+        len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(region);
+
+    var bump: RegionBump = .{ .region = region };
+    const a = bump.allocator();
+
+    const header = try a.create(u32);
+    header.* = 0xC0FFEE;
+    const block = try a.alignedAlloc(u8, .fromByteUnits(4096), 4096);
+    try testing.expect(std.mem.isAligned(@intFromPtr(block.ptr), 4096));
+    try testing.expect(@intFromPtr(block.ptr) &gt;= @intFromPtr(region.ptr));
+    try testing.expect(@intFromPtr(block.ptr) + block.len &lt;= @intFromPtr(region.ptr) + region.len);
+
+    // ArrayList growth goes through remap/resize: it grows in place at the top.
+    var list: std.ArrayList(u8) = .empty;
+    try list.appendSlice(a, "abc");
+    try list.appendSlice(a, "defghijklmnop");
+    try testing.expectEqualStrings("abcdefghijklmnop", list.items);
+
+    try testing.expectError(error.OutOfMemory, a.alloc(u8, len));
+}</code></pre>
+          </figure>
+
+          <pre class="diagram"> region (4 pages, page-aligned, from mmap)
+ ┌────┬───────────pad──────────┬──────────── block (4096, align 4096) ────────────┬──list──┬─────free─────┐
+ │u32 │░░░░░░░░░░░░░░░░░░░░░░░░│                                                  │abc..nop│              │
+ └────┴────────────────────────┴──────────────────────────────────────────────────┴────────┴──────────────┘
+ ^ region.ptr                                                                              ^ end</pre>
+
+          <p>Notice that the alignment logic is <code>alignment.forward(base + end) - base</code>. It aligns the <strong>address</strong>, not the offset. Here the two agree because the region itself is page-aligned, but aligning the offset is a classic bug when the base is not aligned.</p>
+        </section>
+
+        <section class="section section--task" id="try-it">
+          <h2>Try it</h2>
+
+          <h3>Exercise 1: an allocator that fails on purpose</h3>
+
+          <p>Write <code>FailAfter</code>, a wrapper whose <code>alloc</code> returns <code>null</code> for allocation number <code>fail_index</code> (0-based) and forwards everything else. Use it to prove that this function does not leak when its second allocation fails:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p6_exercises_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p6_exercises_test.zig (excerpt)
+fn twoBuffers(gpa: Allocator) ![2][]u8 {
+    const a = try gpa.alloc(u8, 16);
+    errdefer gpa.free(a);
+    const b = try gpa.alloc(u8, 16);
+    return .{ a, b };
+}</code></pre>
+          </figure>
+
+          <div class="hint-stack">
+            <details class="hint" data-tier="3">
+              <summary>Answer</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p6_exercises_test.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// examples/p6_exercises_test.zig (excerpt)
+const FailAfter = struct {
+    child: Allocator,
+    fail_index: usize,
+    count: usize = 0,
+
+    pub fn allocator(self: *FailAfter) Allocator {
+        return .{ .ptr = self, .vtable = &amp;.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: Alignment, ra: usize) ?[*]u8 {
+        const self: *FailAfter = @ptrCast(@alignCast(ctx));
+        defer self.count += 1;
+        if (self.count == self.fail_index) return null;
+        return self.child.rawAlloc(len, a, ra);
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: Alignment, n: usize, ra: usize) bool {
+        const self: *FailAfter = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(m, a, n, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *FailAfter = @ptrCast(@alignCast(ctx));
+        return self.child.rawRemap(m, a, n, ra);
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: Alignment, ra: usize) void {
+        const self: *FailAfter = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(m, a, ra);
+    }
+};
+
+// ...
+
+test "exercise 1: FailAfter exercises the errdefer path" {
+    var fa: FailAfter = .{ .child = testing.allocator, .fail_index = 1 };
+    try testing.expectError(error.OutOfMemory, twoBuffers(fa.allocator()));
+    // No leak report from testing.allocator: the errdefer freed `a`.
+}</code></pre>
+                </figure>
+
+                <p>Layering it over <code>testing.allocator</code> gives you failure injection <em>and</em> leak checking. <code>std.testing.FailingAllocator</code> is the production version, with stack traces of the induced failure, and it is what <code>checkAllAllocationFailures</code> uses internally.</p>
+              </div>
+            </details>
+          </div>
+
+          <h3>Exercise 2: pick the allocator</h3>
+
+          <p>For each, choose an allocator and say why: (a) the stage 06 <code>EchoServer.bufs</code>, one <code>buf_size</code> slice per connection slot, allocated in <code>init</code> and freed in <code>deinit</code>; (b) the strings for one stage 08 TUI frame, rebuilt 10 times a second; (c) a 1 MiB buffer you will read with <code>O_DIRECT</code>.</p>
+
+          <div class="hint-stack">
+            <details class="hint" data-tier="3">
+              <summary>Answer</summary>
+              <div class="hint__body">
+                <p>(a) The <code>gpa</code> you are passed. It is one allocation (or one per slot) with a clear owner and lifetime, and using the caller's allocator keeps it leak-checked in tests. Slots are <em>reused</em>, never freed per connection, which is the free-list idea from stage 06. (b) An <code>ArenaAllocator</code> that you <code>reset(.retain_capacity)</code> after each frame, or a <code>FixedBufferAllocator</code> over a stack buffer if you can bound the frame size. After the first frame, neither touches the OS. (In the actual stage, <code>renderFrame</code> writes straight into a <code>*std.Io.Writer</code> and needs no allocator at all, which is even better.) (c) <code>gpa.alignedAlloc(u8, .fromByteUnits(4096), 1 &lt;&lt; 20)</code>, keeping the <code>[]align(4096) u8</code> type so the guarantee follows the slice everywhere, including into <code>free</code>.</p>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section section--hints" id="pitfalls">
+          <h2>Pitfalls</h2>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Freeing a different slice than you allocated.</strong> <code>free</code> must get the exact length (and alignment) of the allocation. Returning <code>list.items</code> instead of <code>list.toOwnedSlice(gpa)</code> hands the caller a slice shorter than the list's capacity, so the caller's <code>free</code> is a wrong-size free. Stage 00's tests catch exactly this.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Moving an allocator struct after calling <code>.allocator()</code>.</strong> The returned <code>Allocator</code> stores <code>ptr = self</code>. If you then copy the <code>ArenaAllocator</code> or <code>FixedBufferAllocator</code> by value (return it from a function, put it in an array that grows), the interface still points at the old location. Create the allocator <em>where it will live</em> and take <code>.allocator()</code> from there.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Freeing mmap'd memory with an allocator</strong> (or <code>munmap</code>ing an allocation). Regions and allocations are different things with different release calls. Keep them apart in the types: <code>sys.Region</code> for mappings, ordinary slices from <code>gpa</code> for allocations.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Losing the alignment in the type.</strong> <code>const buf: []u8 = try gpa.alignedAlloc(u8, .fromByteUnits(4096), n);</code> compiles (the alignment coerces away), but now <code>gpa.free(buf)</code> passes alignment 1. Keep the <code>[]align(4096) u8</code> type all the way to <code>free</code>.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Arena-allocating long-lived things in a loop.</strong> An arena never reuses individual frees, so allocating per connection from a process-lifetime arena grows forever. Use arenas for "allocate a lot, then drop everything at once" lifetimes only.</p>
+          </aside>
+        </section>
+
+        <section class="section section--reading" id="further-reading">
+          <h2>Further reading</h2>
+          <ul class="reading-list">
+            <li>Zig language reference (0.16.0), section <strong>Memory</strong>, especially <strong>Choosing an Allocator</strong>. Also <strong>Alignment</strong> and <strong>errdefer</strong>.</li>
+            <li>Source, 0.16.0:
+              <ul>
+                <li><code>std/mem/Allocator.zig</code>: <code>VTable</code>, <code>alignedAlloc</code>, <code>free</code>, <code>remap</code>, <code>failing</code>.</li>
+                <li><code>std/mem.zig</code>: <code>Alignment</code> (line 22).</li>
+                <li><code>std/heap.zig</code>: <code>page_allocator</code>, <code>smp_allocator</code>, <code>c_allocator</code>, <code>stackFallback</code>, <code>pageSize</code>, <code>page_size_min</code>.</li>
+                <li><code>std/heap/debug_allocator.zig</code>: <code>Config</code> and the leak report.</li>
+                <li><code>std/heap/ArenaAllocator.zig</code>: <code>ResetMode</code> and the long comment on <code>reset</code>.</li>
+                <li><code>std/heap/FixedBufferAllocator.zig</code>: a complete allocator in about 300 lines (including tests), a good model for your own.</li>
+                <li><code>std/testing.zig</code>: <code>allocator</code>, <code>checkAllAllocationFailures</code>. Also <code>std/testing/FailingAllocator.zig</code>.</li>
+                <li><code>std/start.zig</code>: <code>callMain</code>, where juicy main picks <code>init.gpa</code> and <code>init.arena</code>.</li>
+                <li><code>std/posix.zig</code>: <code>mmap</code>, <code>munmap</code>.</li>
+              </ul>
+            </li>
+            <li><code>man 2 open</code> (the <code>O_DIRECT</code> section on alignment) and <code>man 2 mmap</code>.</li>
+            <li><code>examples/p6_allocators_test.zig</code>, <code>examples/p6_exercises_test.zig</code>, <code>examples/p6_juicy_main.zig</code>: every snippet above, runnable.</li>
+          </ul>
+        </section>
+
+        <div class="checkpoint-card">
+          <p class="checkpoint-card__label">Finished reading?</p>
+          <div class="checkpoint-card__actions">
+            <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark primer read</button>
+            <small>Marks this primer done on this device.</small>
+          </div>
+        </div>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Primer navigation">
+        <a class="stage-nav__link stage-nav__link--prev" href="p5-comptime.html">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">P5 · comptime &amp; generics</span>
+        </a>
+        <a class="stage-nav__link stage-nav__link--next" href="p7-async-io.html">
+          <span class="stage-nav__dir">Next →</span>
+          <span class="stage-nav__title">P7 · Async I/O (std.Io)</span>
+        </a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="../index.html">Course home</a></p>
+  </footer>
+</body>
+</html>

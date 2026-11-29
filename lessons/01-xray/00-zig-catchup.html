@@ -1,0 +1,706 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Stage 00 · Zig 0.16 catch-up — Proxy Quest</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/lesson.js" defer></script>
+</head>
+<body data-stage="01-xray/00">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="../index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="../index.html#project-01-xray">Project 1 · X-Ray</a></li>
+          <li aria-current="page">Stage 00</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Course stages">
+      <nav aria-label="Project 1 stages">
+        <p class="sidebar__title">Project 1 · X-Ray</p>
+        <ol class="stage-list">
+          <li class="stage-item is-current" data-stage="01-xray/00"><a href="00-zig-catchup.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">00</span><span class="stage-name">Zig 0.16 catch-up</span></a></li>
+          <li class="stage-item" data-stage="01-xray/01"><a href="01-hello-ring-fd.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">01</span><span class="stage-name">Hello, ring fd</span></a></li>
+          <li class="stage-item" data-stage="01-xray/02"><a href="02-mapping-the-rings.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">02</span><span class="stage-name">Mapping the rings</span></a></li>
+          <li class="stage-item" data-stage="01-xray/03"><a href="03-first-light-nop.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">03</span><span class="stage-name">First light: NOP</span></a></li>
+          <li class="stage-item" data-stage="01-xray/04"><a href="04-batching-and-pressure.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">04</span><span class="stage-name">Batching &amp; pressure</span></a></li>
+          <li class="stage-item" data-stage="01-xray/05"><a href="05-real-io-files-nvme.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">05</span><span class="stage-name">Real I/O: files &amp; NVMe</span></a></li>
+          <li class="stage-item" data-stage="01-xray/06"><a href="06-echo-on-the-ring.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">06</span><span class="stage-name">Echo on the ring</span></a></li>
+          <li class="stage-item" data-stage="01-xray/07"><a href="07-first-reverse-proxy.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">07</span><span class="stage-name">The first reverse proxy</span></a></li>
+          <li class="stage-item" data-stage="01-xray/08"><a href="08-xray-vision.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">08</span><span class="stage-name">X-Ray vision</span></a></li>
+        </ol>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">Stage 00</p>
+          <h1>Zig 0.16 catch-up</h1>
+          <p class="lead">Welcome to Proxy Quest. Over five projects you'll build a reverse proxy on io_uring, first from raw syscalls and later all the way down to NVMe passthrough. Before any of that, we need your Zig to be current.</p>
+          <p class="lesson-meta"><span>Project 1 · X-Ray</span><span class="meta-time">~45–60 min</span></p>
+          <ul class="chips">
+            <li class="chip">std.process.Init</li>
+            <li class="chip">std.Io interface</li>
+            <li class="chip">Io.Writer + flush()</li>
+            <li class="chip">unmanaged ArrayList</li>
+            <li class="chip">build.zig root_module</li>
+            <li class="chip">cross-compiling + Docker</li>
+          </ul>
+        </header>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+        <section class="section section--concept" id="concept">
+          <h2>Concept</h2>
+          <p>If you last wrote Zig around 0.14, a lot of what you know still holds: allocators, error unions, <code>defer</code>/<code>errdefer</code>, comptime, slices. Two releases later, though, the standard library has a new idea of what I/O <em>is</em>, and a handful of everyday APIs changed shape. This stage covers exactly those changes. Three small functions, nine tests, and by the end the <code>xray</code> CLI will greet you.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Zig primer</p>
+            <p><a href="../primers/p1-interfaces.html">Deep dive: Interfaces in Zig, the design behind std.Io.Writer</a></p>
+          </aside>
+
+          <h3>Why this stage exists</h3>
+          <p>Zig 0.15 and 0.16 rebuilt I/O in the standard library. Three changes matter for this course:</p>
+          <ol>
+            <li><strong>I/O is an interface (0.16).</strong> <code>std.Io</code> is a value you pass around, a <code>{ userdata, vtable }</code> pair, like <code>std.mem.Allocator</code>. Files, sockets, sleeping, timers, mutexes, async/await and cancellation all go through it. Your code says <em>what</em> I/O to do, and whoever holds the <code>Io</code> decides <em>how</em>: a thread pool, kqueue, Grand Central Dispatch, or io_uring.</li>
+            <li><strong>Readers and writers were redesigned (0.15, "Writergate").</strong> <code>std.Io.Writer</code> and <code>std.Io.Reader</code> are concrete structs with the buffer <em>inside the interface</em>. The old <code>GenericWriter</code>/<code>AnyWriter</code>/<code>BufferedWriter</code>/<code>getStdOut()</code> family is gone.</li>
+            <li><strong>Containers are unmanaged by default (0.15 and 0.16).</strong> <code>std.ArrayList(T)</code> no longer stores an allocator. You pass one on every call that can allocate or free.</li>
+          </ol>
+          <p>Why care in an io_uring course? Because the new I/O design is the same design you're about to build by hand. A <code>std.Io.Writer</code> is a buffer you fill cheaply, plus a <code>drain</code> call that hands the bytes to someone else. An io_uring submission queue is a buffer of requests you fill cheaply, plus an <code>io_uring_enter</code> that hands them to the kernel. In both cases batching is the point, and in both cases nothing happens until you say "go". Once <code>flush()</code> feels natural, <code>io_uring_enter</code> will too.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p><strong>Foreshadowing.</strong> <code>std.Io</code> has more than one backend. In <code>lib/std/Io.zig</code>, <code>std.Io.Evented</code> is defined as <code>Uring</code> on Linux, <code>Kqueue</code> on the BSDs and <code>Dispatch</code> on Apple platforms, and <code>std/Io/Uring.zig</code> is an <code>Io</code> implementation built on <code>std.os.linux.IoUring</code>. We will <strong>not</strong> use it in Project 1. You'll write your own ring from <code>io_uring_setup</code>, <code>mmap</code> and <code>io_uring_enter</code>, which is the whole point. Still, it's good to know the standard library's authors arrived at the same place: io_uring is just one more way to implement "do this I/O".</p>
+          </aside>
+
+          <h3>1. Juicy main: <code>std.process.Init</code></h3>
+          <p>In 0.14, <code>main</code> took no arguments and you went looking for everything: a <code>GeneralPurposeAllocator</code> you set up yourself, <code>std.process.argsAlloc</code>, <code>std.io.getStdOut()</code>. In 0.16, <code>main</code> can ask the runtime to hand it all of that:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/main.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/main.zig (pre-supplied, excerpt)
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+
+    var out_buf: [16 * 1024]u8 = undefined;
+    var out_file: Io.File.Writer = .init(.stdout(), init.io, &amp;out_buf);
+    const out = &amp;out_file.interface;
+    defer out.flush() catch {};
+    // ...
+    if (eql(cmd, "hello")) return cmdHello(init.gpa, out, rest);</code></pre>
+          </figure>
+
+          <p>What's in the box (from <code>lib/std/process.zig</code>, <code>pub const Init</code>):</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>field</th><th>type</th><th>what it is</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>init.io</code></td><td><code>std.Io</code></td><td>the default I/O implementation. In <code>start.zig</code> it's a <code>std.Io.Threaded</code>.</td></tr>
+                <tr><td><code>init.gpa</code></td><td><code>std.mem.Allocator</code></td><td>general-purpose allocator. In Debug builds it's a <code>DebugAllocator</code> with leak checking.</td></tr>
+                <tr><td><code>init.arena</code></td><td><code>*std.heap.ArenaAllocator</code></td><td>process-lifetime arena, freed at exit, thread-safe. Call <code>.allocator()</code> on it.</td></tr>
+                <tr><td><code>init.minimal.args</code></td><td><code>std.process.Args</code></td><td>command-line args. <code>toSlice(arena)</code> gives <code>[]const [:0]const u8</code>.</td></tr>
+                <tr><td><code>init.minimal.environ</code></td><td><code>std.process.Environ</code></td><td>the raw environment</td></tr>
+                <tr><td><code>init.environ_map</code></td><td><code>*Environ.Map</code></td><td>the environment parsed into a map</td></tr>
+                <tr><td><code>init.preopens</code></td><td><code>Preopens</code></td><td>named files from the parent process (mostly for WASI)</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>You don't have to take the whole thing. <code>start.zig</code> checks your signature: <code>pub fn main()</code> still works, and <code>pub fn main(init: std.process.Init.Minimal)</code> gets only <code>args</code> and <code>environ</code> and skips setting up the allocators and <code>Io</code>. The course's own test runner (<code>tests/runner.zig</code>) uses the <code>Minimal</code> form.</p>
+
+          <p>The <em>why</em>: args and the environment are no longer globals in 0.16, and I/O needs an <code>Io</code> instance. Instead of every program writing the same ten lines of setup, the runtime builds the defaults and passes them in. Your code receives its capabilities as values, which keeps it testable. The tests in this stage pass your functions a fake writer, and your functions can't tell the difference.</p>
+
+          <h3>2. The new <code>std.Io.Writer</code>: the interface lives in the buffer</h3>
+          <p>Here's the entire state of a <code>std.Io.Writer</code> (<code>lib/std/Io/Writer.zig</code>):</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/std/Io/Writer.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/std/Io/Writer.zig (excerpt)
+vtable: *const VTable,
+/// If this has length zero, the writer is unbuffered, and `flush` is a no-op.
+buffer: []u8,
+/// In `buffer` before this are buffered bytes, after this is `undefined`.
+end: usize = 0,</code></pre>
+          </figure>
+
+          <p>A buffer, a fill level, and a vtable whose main entry is <code>drain(w, data, splat)</code>: "send <code>buffer[0..end]</code>, then these slices, somewhere." The hot path (<code>print</code>, <code>writeAll</code>, <code>writeByte</code>) just copies bytes into <code>buffer</code> and bumps <code>end</code>. No virtual call, no syscall. <code>drain</code> only runs when the bytes don't fit, or when you call <code>flush()</code>.</p>
+
+          <p>Before, buffering was something you wrapped around a writer (<code>std.io.bufferedWriter(file.writer())</code>). Now the buffer is part of the interface and you have to supply it, and that's deliberate. You choose the buffer's size and where it lives (stack, static, heap), and every layer of code that receives a <code>*std.Io.Writer</code> can use the fast path without knowing what's underneath.</p>
+
+          <p>To get a writer for a file you create the <em>implementation</em> (<code>std.Io.File.Writer</code>) and take a pointer to its <code>interface</code> field:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">snippet</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// how main.zig gets stdout
+var out_buf: [16 * 1024]u8 = undefined;                              // you own the buffer
+var out_file: Io.File.Writer = .init(.stdout(), init.io, &amp;out_buf);  // the implementation
+const out = &amp;out_file.interface;                                     // *Io.Writer: pass this around
+defer out.flush() catch {};                                          // don't forget!</code></pre>
+          </figure>
+
+          <p>Methods you'll actually use (all verified in <code>Io/Writer.zig</code>, all return <code>std.Io.Writer.Error!void</code>, where <code>Error = error{WriteFailed}</code>):</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>method</th><th>does</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>w.print(comptime fmt, args)</code></td><td>formatted output, same placeholders as <code>std.fmt</code></td></tr>
+                <tr><td><code>w.writeAll(bytes)</code></td><td>all of <code>bytes</code></td></tr>
+                <tr><td><code>w.writeByte(b)</code></td><td>one byte</td></tr>
+                <tr><td><code>w.splatByteAll(b, n)</code></td><td>byte <code>b</code>, <code>n</code> times (great for <code>====</code> rules)</td></tr>
+                <tr><td><code>w.splatBytesAll(bytes, n)</code></td><td>the slice <code>bytes</code>, <code>n</code> times</td></tr>
+                <tr><td><code>w.flush()</code></td><td>drain everything buffered to the sink</td></tr>
+                <tr><td><code>w.buffered()</code></td><td>the bytes not yet drained (<code>buffer[0..end]</code>)</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>And some ready-made writers:</p>
+          <ul>
+            <li><code>std.Io.Writer.fixed(&amp;buf)</code> writes into a fixed buffer and returns <code>error.WriteFailed</code> when it's full. Its <code>flush</code> does nothing. The banner tests use it and read the result back with <code>w.buffered()</code>.</li>
+            <li><code>std.Io.Writer.Allocating.init(gpa)</code> grows on the heap. Use <code>aw.writer</code> for the interface, <code>aw.written()</code> for the bytes, and <code>aw.deinit()</code> when done.</li>
+            <li><code>std.Io.Writer.Discarding</code>, and <code>.failing</code>, which fails every write.</li>
+          </ul>
+
+          <p>Format string changes since 0.14 that will bite you:</p>
+          <ul>
+            <li>A slice needs a specifier: <code>{s}</code> for strings, <code>{any}</code> for anything. Plain <code>{}</code> on a <code>[]const u8</code> is now a compile error: <em>"cannot format slice without a specifier (i.e. {s}, {x}, {b64}, or {any})"</em>.</li>
+            <li><code>{f}</code> calls a type's <code>format</code> method, whose signature is now <code>pub fn format(self: T, w: *std.Io.Writer) std.Io.Writer.Error!void</code>. No format string, no options.</li>
+            <li><code>{t}</code> prints an enum tag or error name (<code>error.InvalidPort</code> prints <code>InvalidPort</code>).</li>
+            <li>Padding works as before: <code>{d:0&gt;2}</code> means fill with <code>0</code>, right-align (<code>&gt;</code>), width 2. So <code>3</code> becomes <code>03</code> and <code>12</code> stays <code>12</code>.</li>
+          </ul>
+
+          <p>Reading is the mirror image: <code>std.Io.File.Reader.init(.stdin(), io, &amp;buf)</code>, then <code>&amp;reader.interface</code> is a <code>*std.Io.Reader</code> with <code>takeDelimiter('\n')</code>, <code>takeByte()</code>, <code>peek(n)</code>, <code>take(n)</code> and friends. You won't need a Reader in this stage, but the stretch goal uses one.</p>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><strong>Under the hood: a writer in 30 lines.</strong> Open <code>tests/harness.zig</code> and find <code>SinkWriter</code>. It's a complete <code>std.Io.Writer</code> implementation: a struct with a <code>writer: std.Io.Writer</code> field, a vtable with just <code>.drain</code>, and a <code>drain</code> that copies <code>w.buffer[0..w.end]</code> and then <code>data</code> (repeating the last slice <code>splat</code> times) into a 4 KiB "sink" array, then resets <code>w.end = 0</code>. It recovers its own struct with <code>@fieldParentPtr("writer", w)</code>. That's how every implementation works, including <code>File.Writer</code>, whose <code>drain</code> does a <code>writev</code>. The tests give your <code>writeReport</code> a <code>SinkWriter</code> with a 64-byte buffer, so they can see exactly which bytes made it out of the buffer and which are still sitting in it.</p>
+          </aside>
+
+          <h3>3. Unmanaged <code>std.ArrayList</code> is the default</h3>
+          <p>In 0.14, <code>std.ArrayList(T)</code> stored its allocator and <code>std.ArrayListUnmanaged(T)</code> didn't. Now <code>std.ArrayList(T)</code> <em>is</em> the unmanaged one (<code>array_list.Aligned(T, null)</code>). <code>std.ArrayListUnmanaged</code> is a deprecated alias for it, and the old managed version survives as the deprecated <code>std.array_list.Managed</code>.</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">snippet</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// the 0.16 shape (this exact pattern is in main.zig's cmdHello)
+var list: std.ArrayList([]const u8) = .empty;   // not .init(gpa)
+defer list.deinit(gpa);                         // allocator passed in
+try list.append(gpa, "accept");                 // allocator passed in
+const owned = try list.toOwnedSlice(gpa);       // caller now owns `owned`</code></pre>
+          </figure>
+
+          <p>The rules from <code>array_list.zig</code>:</p>
+          <ul>
+            <li>Start from <code>.empty</code> (or <code>try .initCapacity(gpa, n)</code>). The source says <em>"Default initialization of this struct is deprecated; use <code>.empty</code> instead."</em></li>
+            <li>Pass the allocator to anything that may allocate or free: <code>append</code>, <code>appendSlice</code>, <code>ensureTotalCapacity</code>, <code>deinit</code>, <code>toOwnedSlice</code>, and so on. Read-only access needs no allocator. <code>list.items</code> is a plain field you index directly.</li>
+            <li><strong>Use the same allocator for the list's whole life.</strong> Nothing checks this for you anymore.</li>
+            <li><code>toOwnedSlice(gpa)</code> gives you a slice of exactly <code>items.len</code> elements (it remaps the allocation down to that size, or copies into a fresh one) and resets the list to <code>.empty</code>. A later <code>deinit</code> is then harmless.</li>
+          </ul>
+
+          <p>Why the change: a struct that holds an allocator costs 16 extra bytes per container and hides where allocation happens. A struct of ten lists stores the same allocator ten times. Unmanaged containers make every allocating call visible at the call site, which is exactly what you want in code that sits on a hot I/O path.</p>
+
+          <h3>4. build.zig in 0.16</h3>
+          <p>Open <code>projects/01-xray/build.zig</code>. Things that look different from 0.14:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">build.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// build.zig (excerpt)
+const target = b.standardTargetOptions(.{});      // gives you -Dtarget=...
+const optimize = b.standardOptimizeOption(.{});   // gives you -Doptimize=...
+
+const xray_mod = b.addModule("xray", .{           // public module: @import("xray")
+    .root_source_file = b.path("src/root.zig"),
+    .target = target,
+    .optimize = optimize,
+});
+
+const exe = b.addExecutable(.{
+    .name = "xray",
+    .root_module = b.createModule(.{              // private module for the exe's root
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &amp;.{.{ .name = "xray", .module = xray_mod }},
+    }),
+});</code></pre>
+          </figure>
+
+          <ul>
+            <li><strong><code>root_module</code> is required.</strong> <code>ExecutableOptions</code> has no <code>root_source_file</code>, <code>target</code> or <code>optimize</code> fields anymore. You build a <code>*Module</code> and hand it over. (0.16 removed the deprecated "implicit root module" path.) Target and optimize mode now belong to modules, not artifacts.</li>
+            <li><strong><code>b.addModule</code> vs <code>b.createModule</code>.</strong> Both make a module. <code>addModule</code> also <em>exports</em> it under a name, so packages that depend on yours can import it. <code>createModule</code> is private to this build.</li>
+            <li><strong><code>.imports</code></strong> wires names to modules, which is how the tests can say <code>@import("xray")</code> and <code>@import("harness")</code>.</li>
+            <li><strong>Custom test runner.</strong> <code>b.addTest(.{ .root_module = mod, .test_runner = .{ .path = b.path("tests/runner.zig"), .mode = .simple } })</code> swaps Zig's default runner for ours, which prints the ✓/✗ lines and turns <code>TODO</code> panics into friendly messages.</li>
+            <li><strong>Project options.</strong> <code>b.option(u8, "upto", ...)</code> adds <code>-Dupto=N</code>. The <code>tests</code> step installs <code>stage00..stageNN</code> into <code>zig-out/tests/</code>, and <code>test-NN</code> steps build and run a single stage (Linux only).</li>
+          </ul>
+
+          <p>Run <code>zig build -l</code> inside <code>projects/01-xray</code> to see every step.</p>
+
+          <h4>Cross-compiling to <code>aarch64-linux-musl</code></h4>
+          <p>io_uring is a Linux API, and you're (probably) on a Mac. Zig cross-compiles out of the box. <code>standardTargetOptions</code> reads <code>-Dtarget</code>, and Zig ships its own musl libc and linker, so there's no toolchain to install:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">cd projects/01-xray</span></span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">zig build -Dtarget=aarch64-linux-musl</span></span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">file zig-out/bin/xray</span></span>
+<span class="term-line">zig-out/bin/xray: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, with debug_info, not stripped</span></code></pre>
+          </div>
+
+          <p><em>Statically linked</em> is why we pick musl. The binary depends on nothing in the container, so it runs in a bare <code>alpine:3.20</code>. <code>./quest</code> chooses <code>aarch64</code> or <code>x86_64</code> from <code>uname -m</code>, so Docker on an Apple Silicon Mac runs it natively in the Linux VM, with no emulation.</p>
+
+          <h4>Why Docker, and why <code>seccomp=unconfined</code></h4>
+          <p>On macOS, <code>./quest</code> runs each test binary like this:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line">docker run --rm --security-opt seccomp=unconfined -v &lt;zig-out/tests&gt;:/quest:ro -w /tmp alpine:3.20 timeout 120 /quest/stage00</span></code></pre>
+          </div>
+
+          <p>Docker Desktop runs containers in a small Linux VM, so you get a real Linux kernel with real io_uring. Docker also applies a seccomp filter that allows only certain syscalls, and recent Docker Engine releases (25.0 and later) block <code>io_uring_setup</code>, <code>io_uring_enter</code> and <code>io_uring_register</code> in that default profile. io_uring has had a long run of kernel CVEs, so many sandboxes (Docker, ChromeOS, Android, some cloud kernels via the <code>kernel.io_uring_disabled</code> sysctl) turn it off. A blocked call fails with <code>EPERM</code>, which looks like <em>your</em> bug. <code>seccomp=unconfined</code> removes the filter for our throwaway test container. <code>./quest doctor</code> tells you whether your Docker's default profile would have blocked it. On a Linux machine, <code>./quest</code> skips Docker and runs the binaries directly.</p>
+        </section>
+
+        <section class="section section--goal" id="goal">
+          <h2>Goal</h2>
+          <p class="lead">Implement three functions in <code>projects/01-xray/src/catchup.zig</code>:</p>
+          <ul>
+            <li><code>writeBanner</code>: one formatted line through a <code>*std.Io.Writer</code>, <strong>without</strong> flushing.</li>
+            <li><code>writeReport</code>: numbered lines plus a footer, <strong>then flush</strong>.</li>
+            <li><code>parsePorts</code>: parse <code>"8080, 9000,9001"</code> into a caller-owned <code>[]u16</code> using an unmanaged <code>std.ArrayList</code>, leaking nothing on any path.</li>
+          </ul>
+          <p>When you're done, <code>./quest test 00</code> shows 9 green checks and <code>./quest run -- hello a b c</code> prints a banner and a numbered list.</p>
+        </section>
+
+        <section class="section section--task" id="your-task">
+          <h2>Your task</h2>
+          <p>Everything lives in <strong><code>projects/01-xray/src/catchup.zig</code></strong>. Each function currently <code>@panic</code>s with a <code>TODO(stage 00)</code> message. Replace the whole body, including the <code>_ = x;</code> lines (Zig will complain about pointless discards once you use the parameters). The tests are in <code>projects/01-xray/tests/stage00.zig</code>. Read them, they're short.</p>
+
+          <h3><code>writeBanner</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/catchup.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/catchup.zig
+pub fn writeBanner(w: *Io.Writer, project: []const u8, stage: u8, title: []const u8) Io.Writer.Error!void</code></pre>
+          </figure>
+
+          <p>Write exactly one line:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">text</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">== Proxy Quest :: &lt;project&gt; :: stage &lt;NN&gt; :: &lt;title&gt; ==\n</code></pre>
+          </figure>
+
+          <p><code>NN</code> is <code>stage</code> zero-padded to two digits. <strong>Do not flush.</strong> The caller decides when bytes leave the buffer. In <code>xray hello</code>, the banner and the report go out together in one flush.</p>
+
+          <p>The tests check:</p>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>test</th><th>input</th><th>expected</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>writeBanner prints the exact banner line</td><td><code>(w, "X-Ray", 3, "First light: NOP")</code></td><td><code>== Proxy Quest :: X-Ray :: stage 03 :: First light: NOP ==\n</code></td></tr>
+                <tr><td>writeBanner does not pad two-digit stages further</td><td><code>(w, "Gremlin", 12, "Chaos")</code></td><td><code>== Proxy Quest :: Gremlin :: stage 12 :: Chaos ==\n</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>Both use a <code>std.Io.Writer.fixed(&amp;buf)</code> writer and compare <code>w.buffered()</code>, so every character counts: two <code>=</code> on each side, spaces around every <code>::</code>, and a trailing <code>\n</code>.</p>
+
+          <h3><code>writeReport</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/catchup.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/catchup.zig
+pub fn writeReport(w: *Io.Writer, lines: []const []const u8) Io.Writer.Error!void</code></pre>
+          </figure>
+
+          <p>For each line write <code>"&lt;n&gt;. &lt;line&gt;\n"</code>, with <code>n</code> starting at <strong>1</strong>. Then write <code>"-- &lt;count&gt; items --\n"</code>, where count is the number of lines (yes, <code>1 items</code>, it's a machine, not a poet). Then <strong><code>flush()</code></strong> so every byte reaches the sink before you return.</p>
+
+          <p>The tests check:</p>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>test</th><th>writer</th><th>expected bytes at the sink</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>writeReport numbers lines and flushes them to the sink</td><td><code>SinkWriter</code> with a <strong>64-byte</strong> buffer, lines <code>accept, recv, send</code></td><td><code>1. accept\n2. recv\n3. send\n-- 3 items --\n</code></td></tr>
+                <tr><td>writeReport with a tiny buffer still delivers every byte</td><td><strong>8-byte</strong> buffer, one line longer than the buffer</td><td><code>1. a fairly long line that overflows the buffer\n2. x\n-- 2 items --\n</code></td></tr>
+                <tr><td>writeReport with no lines</td><td>16-byte buffer, <code>&amp;.{}</code></td><td><code>-- 0 items --\n</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>The 64-byte case is the trap. The whole report fits in the buffer, so if you skip the flush, <code>drain</code> never runs and the sink receives <strong>nothing</strong>.</p>
+
+          <h3><code>parsePorts</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/catchup.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/catchup.zig
+pub const ParsePortsError = error{InvalidPort} || Allocator.Error;
+pub fn parsePorts(gpa: Allocator, csv: []const u8) ParsePortsError![]u16</code></pre>
+          </figure>
+
+          <p>Parse a comma-separated list of TCP ports:</p>
+          <ul>
+            <li>Split on <code>,</code>.</li>
+            <li>Trim spaces and tabs around each item.</li>
+            <li>Skip items that are empty after trimming (<code>"80,,81,"</code> gives <code>{80, 81}</code>).</li>
+            <li>Each remaining item must be a decimal integer in <strong>1..65535</strong>. Anything else is <code>error.InvalidPort</code>.</li>
+            <li>Return a slice the <strong>caller owns</strong> and frees with <code>gpa.free</code>. Build it with an unmanaged <code>std.ArrayList(u16)</code>.</li>
+          </ul>
+
+          <p>The tests check (all with <code>std.testing.allocator</code>, which fails a test on any leak or bad free):</p>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>test</th><th>input</th><th>expected</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>parsePorts parses a clean list</td><td><code>"8080,9000,9001"</code></td><td><code>{8080, 9000, 9001}</code></td></tr>
+                <tr><td>parsePorts trims whitespace and skips empty items</td><td><code>" 8080 ,, 9000,\t9001 ,"</code></td><td><code>{8080, 9000, 9001}</code></td></tr>
+                <tr><td>parsePorts of an empty string is an empty slice</td><td><code>""</code></td><td><code>len == 0</code>, and <code>gpa.free</code> on it must be fine</td></tr>
+                <tr><td>parsePorts rejects bad ports without leaking</td><td><code>"80,abc"</code>, <code>"0"</code>, <code>"70000"</code>, <code>"80,-1"</code>, <code>"8080,9000,x"</code></td><td><code>error.InvalidPort</code> every time, and <strong>no leak</strong></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>Look closely at the bad inputs. <code>"80,abc"</code> and <code>"8080,9000,x"</code> fail <em>after</em> you've already appended good ports, so memory is allocated when the error happens. <code>"0"</code> parses fine as a <code>u16</code> but isn't a valid port. <code>"70000"</code> and <code>"-1"</code> don't fit in a <code>u16</code> at all. Every failure, whatever its cause, has to come out as <code>error.InvalidPort</code>, never as <code>error.Overflow</code> or <code>error.InvalidCharacter</code>.</p>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Forgetting <code>flush()</code> loses output, silently.</strong> Nothing warns you. The bytes sit in <code>buffer[0..end]</code>, and when the writer goes out of scope they're gone. Worse, sometimes it <em>seems</em> to work: the 8-byte "tiny buffer" test passes even without a flush, because long writes overflow the buffer and get drained along the way. And <code>xray hello</code> prints fine either way, because <code>main.zig</code> has <code>defer out.flush() catch {};</code>. That's why the 64-byte test exists. Rule of thumb: whoever owns the end of a logical message flushes, and the outermost owner (main) flushes once more on the way out.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Never copy the interface out of its implementation.</strong> <code>File.Writer</code>'s <code>drain</code> finds its own struct with <code>@fieldParentPtr("interface", w)</code>, so a <code>*std.Io.Writer</code> only works while it points at the <code>interface</code> field <em>inside</em> a live <code>File.Writer</code>. This compiles, and then crashes:</p>
+            <figure class="codeblock">
+              <figcaption class="codeblock__header"><span class="codeblock__file">snippet</span>
+                <button type="button" class="copy-btn">Copy</button></figcaption>
+              <pre><code class="language-zig">// DON'T: copies the interface out of `fw`
+const fw: std.Io.File.Writer = .init(.stdout(), init.io, &amp;buf);
+var copy = fw.interface;          // a copy, detached from fw
+try copy.writeAll("hello\n");
+try copy.flush();                 // drain does @fieldParentPtr on the copy -&gt; garbage</code></pre>
+            </figure>
+            <div class="terminal" role="region" aria-label="Example terminal output">
+              <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+              <pre><code><span class="term-line term-fail">Segmentation fault at address 0x0</span></code></pre>
+            </div>
+            <p>Always write <code>const out = &amp;file_writer.interface;</code> (take its address), keep the <code>File.Writer</code> as a <code>var</code> that outlives every use of <code>out</code>, and don't return either one from a function that owns the buffer on its stack. A hint you're about to do this: Zig says <em>"local variable is never mutated"</em> about your <code>File.Writer</code>.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>The allocator travels with every call, and <code>items</code> is not yours to return.</strong> With unmanaged lists the compiler can't stop you from mixing allocators, so use one <code>gpa</code> for the whole life of the list. And <code>return list.items;</code> compiles, because it's a <code>[]u16</code>, but its length is the element count while the allocation is the (larger) capacity. When the test frees it, the <code>DebugAllocator</code> catches the mismatch and panics with <code>Invalid free</code>, and <code>./quest</code> reports the crash as "did you return list.items instead of list.toOwnedSlice(gpa)?". Use <code>toOwnedSlice(gpa)</code>, which shrinks the allocation to fit and hands over ownership.</p>
+          </aside>
+        </section>
+
+        <section class="section section--hints" id="hints">
+          <h2>Hints</h2>
+          <p>Try each function on your own first. Each tier gives away a bit more than the last.</p>
+
+          <h3>writeBanner</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: writeBanner</summary>
+              <div class="hint__body">
+                <p>It's one call. Which <code>std.Io.Writer</code> method takes a comptime format string and a tuple of arguments? Strings need a specifier now, and zero-padding is part of the placeholder syntax.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: writeBanner</summary>
+              <div class="hint__body">
+                <p>Use <code>try w.print(fmt, .{ project, stage, title })</code>. Inside <code>fmt</code>, use <code>{s}</code> for the two strings and a <code>{d...}</code> placeholder for the stage. In <code>{[specifier]:[fill][alignment][width]}</code>, "fill with zeros, right-align, width 2" is <code>0</code>, <code>&gt;</code>, <code>2</code>. Don't call <code>flush</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: writeBanner</summary>
+              <div class="hint__body">
+                <p>The format string is the banner with three holes: <code>"== Proxy Quest :: {s} :: stage {d:0&gt;2} :: {s} ==\n"</code>. Pass the args in the order the holes appear, and that's the whole function.</p>
+              </div>
+            </details>
+          </div>
+
+          <h3>writeReport</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: writeReport</summary>
+              <div class="hint__body">
+                <p>You need a 1-based counter alongside each line. Zig's <code>for</code> can walk two sequences at once, and one of them can be an open-ended range.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: writeReport</summary>
+              <div class="hint__body">
+                <p><code>for (lines, 1..) |line, n|</code> gives you each line and its number. <code>print</code> the numbered line on each iteration, <code>print</code> the footer with <code>lines.len</code> after the loop, then <code>try w.flush()</code>. With zero lines the loop body never runs, and you still get the footer and the flush.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: writeReport</summary>
+              <div class="hint__body">
+                <p>Three statements: a <code>for</code> over <code>(lines, 1..)</code> whose body is <code>try w.print("{d}. {s}\n", .{ n, line });</code>, then <code>try w.print("-- {d} items --\n", .{lines.len});</code>, then <code>try w.flush();</code>. If the 64-byte test shows <code>got: ""</code>, the flush is missing or never reached.</p>
+              </div>
+            </details>
+          </div>
+
+          <h3>parsePorts</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: parsePorts</summary>
+              <div class="hint__body">
+                <p><code>std.mem</code> has everything you need for the string work: an iterator that splits on a single byte, and a function that trims a set of characters from both ends. For the number, <code>std.fmt.parseInt</code> already rejects most junk. You just have to turn <em>its</em> errors into <em>your</em> error.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: parsePorts</summary>
+              <div class="hint__body">
+                <ol>
+                  <li><code>var list: std.ArrayList(u16) = .empty;</code> and right away <code>errdefer list.deinit(gpa);</code>. That single line makes every later error path leak-free.</li>
+                  <li><code>var it = std.mem.splitScalar(u8, csv, ',');</code> then <code>while (it.next()) |raw| { ... }</code>.</li>
+                  <li><code>std.mem.trim(u8, raw, " \t")</code>. If the result is empty, <code>continue</code>.</li>
+                  <li><code>std.fmt.parseInt(u16, item, 10)</code>. Parsing straight into <code>u16</code> means <code>70000</code> and <code>-1</code> fail with <code>error.Overflow</code>, and <code>abc</code> fails with <code>error.InvalidCharacter</code>. Catch them all and return <code>error.InvalidPort</code>. Then reject <code>0</code> yourself.</li>
+                  <li><code>try list.append(gpa, port);</code>. If it fails, it fails with <code>error.OutOfMemory</code>, which is already part of <code>ParsePortsError</code>.</li>
+                  <li><code>return list.toOwnedSlice(gpa);</code>. For <code>""</code> you get an empty but freeable slice for free.</li>
+                </ol>
+                <p>(<code>std.mem.tokenizeScalar</code> also works and skips empty items for you, but you still need the trim and the empty check, because <code>" "</code> isn't empty until it's trimmed.)</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: parsePorts</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/catchup.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/catchup.zig
+pub fn parsePorts(gpa: Allocator, csv: []const u8) ParsePortsError![]u16 {
+    var list: std.ArrayList(u16) = .empty;
+    errdefer list.deinit(/* ? */);
+
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |raw| {
+        const item = std.mem.trim(u8, raw, /* which characters? */);
+        if (/* nothing left */) continue;
+        const port = std.fmt.parseInt(u16, item, 10) catch /* map every parse error */;
+        if (/* not a valid port */) return error.InvalidPort;
+        try list.append(/* ? */, port);
+    }
+    return /* hand ownership to the caller */;
+}</code></pre>
+                </figure>
+                <p>Why <code>errdefer</code> and not <code>defer</code>? On success, <code>toOwnedSlice</code> has already moved the memory out and left the list empty. On error, you still own what's in the list and must free it. <code>errdefer</code> runs only on the error path.</p>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section section--checkpoint" id="checkpoint">
+          <h2>Checkpoint</h2>
+          <p>First make sure your machine is ready:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest doctor</span></span>
+<span class="term-line">Proxy Quest doctor</span>
+<span class="term-line term-pass">  ✓ zig 0.16.0</span>
+<span class="term-line term-pass">  ✓ Darwin host: tests run in Docker (alpine:3.20, target aarch64-linux-musl)</span>
+<span class="term-line term-pass">  ✓ docker 24.0.7</span>
+<span class="term-line term-pass">  ✓ kernel 6.5.11-linuxkit (aarch64)</span>
+<span class="term-line term-pass">  ✓ io_uring_setup works (features 0x3fff)</span>
+<span class="term-line term-pass">  ✓ io_uring_enter works</span>
+<span class="term-line term-pass">  ✓ O_DIRECT works on /tmp (stage 05 runs the direct-I/O tests)</span>
+<span class="term-line term-pass">  ✓ (info) Docker's default seccomp profile allows io_uring here; quest uses seccomp=unconfined anyway</span>
+<span class="term-line">All good. Start with: ./quest test 00</span></code></pre>
+          </div>
+
+          <p>(Your versions and the last info line may differ. On newer Docker you'll see "blocks io_uring, which is why quest uses seccomp=unconfined".)</p>
+
+          <p>Then run the stage from the repo root:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest test 00</span></span></code></pre>
+          </div>
+
+          <p><strong>Before you write anything</strong>, the runner stops at the first stub it hits:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line">Proxy Quest · 01-xray · stages 00..00 · docker (aarch64-linux-musl)</span>
+
+<span class="term-line">building test binaries...</span>
+
+<span class="term-line">── stage 00 — Zig 0.16 catch-up ──</span>
+<span class="term-line term-fail">  ✗ writeBanner prints the exact banner line</span>
+<span class="term-line term-dim">      TODO(stage 00): catchup.writeBanner: print the banner line with w.print</span>
+<span class="term-line term-dim">      This function is still a stub. Implement it (see the lesson and STAGES.md), then re-run.</span>
+
+
+<span class="term-line">Summary</span>
+<span class="term-line term-fail">  ✗ stage 00 — Zig 0.16 catch-up</span>
+
+<span class="term-line">Stage 00 needs work. Fix it and run ./quest test 00 again.</span></code></pre>
+          </div>
+
+          <p><strong>If you forget the flush</strong> in <code>writeReport</code>, the expected/got diff makes it obvious:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line term-fail">  ✗ writeReport numbers lines and flushes them to the sink</span>
+<span class="term-line term-dim">      bytes that reached the sink:</span>
+<span class="term-line">        expected: "1. accept\n2. recv\n3. send\n-- 3 items --\n"</span>
+<span class="term-line">        got:      ""</span>
+<span class="term-line">      hint: if bytes are missing they are still sitting in the writer's buffer: call w.flush() before returning</span></code></pre>
+          </div>
+
+          <p><strong>If you forget the <code>errdefer</code></strong>, you get one <code>error(DebugAllocator): memory address ... leaked:</code> stack trace per leaking input, pointing at your <code>list.append</code> line, followed by:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line term-fail">  ✗ parsePorts rejects bad ports without leaking</span>
+<span class="term-line term-dim">      memory leak: something allocated with the test allocator was never freed (see trace above)</span></code></pre>
+          </div>
+
+          <p><strong>When everything works:</strong></p>
+
+          <div class="checkpoint-card">
+            <p class="checkpoint-card__label">Run the checkpoint</p>
+            <div class="checkpoint-card__command"><span class="term-prompt">$</span>./quest test 00</div>
+            <div class="checkpoint-card__passing">
+              <p>Passing looks like:</p>
+              <div class="terminal" role="region" aria-label="Example terminal output">
+                <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+                <pre><code><span class="term-line">Proxy Quest · 01-xray · stages 00..00 · docker (aarch64-linux-musl)</span>
+
+<span class="term-line">building test binaries...</span>
+
+<span class="term-line">── stage 00 — Zig 0.16 catch-up ──</span>
+<span class="term-line term-pass">  ✓ writeBanner prints the exact banner line</span>
+<span class="term-line term-pass">  ✓ writeBanner does not pad two-digit stages further</span>
+<span class="term-line term-pass">  ✓ writeReport numbers lines and flushes them to the sink</span>
+<span class="term-line term-pass">  ✓ writeReport with a tiny buffer still delivers every byte</span>
+<span class="term-line term-pass">  ✓ writeReport with no lines</span>
+<span class="term-line term-pass">  ✓ parsePorts parses a clean list</span>
+<span class="term-line term-pass">  ✓ parsePorts trims whitespace and skips empty items</span>
+<span class="term-line term-pass">  ✓ parsePorts of an empty string is an empty slice</span>
+<span class="term-line term-pass">  ✓ parsePorts rejects bad ports without leaking</span>
+
+<span class="term-line term-dim">  9 passed, 0 skipped, 0 failed</span>
+
+<span class="term-line">Summary</span>
+<span class="term-line term-pass">  ✓ stage 00 — Zig 0.16 catch-up</span>
+
+<span class="term-line">All stages up to 00 pass. Next: ./quest test 01</span></code></pre>
+              </div>
+            </div>
+            <div class="checkpoint-card__actions">
+              <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark stage complete</button>
+              <small>Marks this stage done on this device.</small>
+            </div>
+          </div>
+
+          <p>Now take the CLI for a spin. <code>./quest run</code> cross-compiles <code>xray</code> and runs it in the container:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- hello a b c</span></span>
+<span class="term-line">== Proxy Quest :: X-Ray :: stage 00 :: Zig 0.16 catch-up ==</span>
+<span class="term-line">1. a</span>
+<span class="term-line">2. b</span>
+<span class="term-line">3. c</span>
+<span class="term-line">-- 3 items --</span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- hello</span></span>
+<span class="term-line">== Proxy Quest :: X-Ray :: stage 00 :: Zig 0.16 catch-up ==</span>
+<span class="term-line">1. (no arguments: try `xray hello a b c`)</span>
+<span class="term-line">-- 1 items --</span></code></pre>
+          </div>
+
+          <p>Look at <code>cmdHello</code> in <code>src/main.zig</code> while you're there. It's every idea from this stage in nine lines: <code>init.gpa</code> is passed down, an unmanaged <code>ArrayList</code> uses <code>.empty</code> / <code>append(gpa, ...)</code> / <code>deinit(gpa)</code>, and your two functions share one buffered stdout writer.</p>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><strong>Under the hood: what <code>init.io</code> really is, and where your bytes go.</strong> In <code>lib/std/start.zig</code>, <code>callMain</code> sees that your <code>main</code> wants a <code>std.process.Init</code>, so it picks a gpa (a <code>DebugAllocator</code> in Debug builds), creates an <code>ArenaAllocator</code> on the page allocator, and creates a <code>std.Io.Threaded</code>, a thread-pool-backed <code>Io</code>. It passes <code>threaded.io()</code> in as <code>init.io</code>, then calls your <code>main</code>. When your <code>writeReport</code> calls <code>flush()</code>, the path is: <code>Io.Writer.flush</code> → <code>File.Writer</code>'s <code>drain</code> → <code>io.vtable.fileWritePositional</code> (or the streaming variant, for pipes and terminals) → one vectored write syscall on fd 1. You pay for one syscall however many <code>print</code> calls you made. In Stage 03 you'll make the same trade on purpose: queue many SQEs, pay for one <code>io_uring_enter</code>.</p>
+          </aside>
+        </section>
+
+        <section class="section section--stretch" id="stretch-goal">
+          <h2>Stretch goal</h2>
+          <p>All optional, and none of them are tested. Your stage-00 tests must stay green.</p>
+          <ol>
+            <li><strong>Stricter ports.</strong> <code>std.fmt.parseInt</code> accepts a leading <code>+</code> and digit-separator underscores (see <code>parseIntWithGenericCharacter</code> and <code>parseIntWithSign</code> in <code>lib/std/fmt.zig</code>), so <code>parsePorts("+80,8_080")</code> currently returns <code>{80, 8080}</code>. Make your parser accept only <code>[0-9]+</code>. Add your own <code>test</code> block to <code>tests/stage00.zig</code>, or to a scratch file run with <code>zig test</code>.</li>
+            <li><strong>Underline the banner.</strong> Write a <code>writeRule(w, n)</code> helper with <code>w.splatByteAll('=', n)</code> and print a rule exactly as wide as the banner. Hint: format the banner into a <code>std.Io.Writer.fixed</code> buffer first, or count with a <code>std.Io.Writer.Discarding</code>.</li>
+            <li><strong>A Reader round-trip.</strong> Make a tiny native program (macOS is fine, no io_uring needed) that reads lines from stdin with <code>var r: std.Io.File.Reader = .init(.stdin(), init.io, &amp;buf);</code> and <code>while (try r.interface.takeDelimiter('\n')) |line| ...</code>, then runs each line through <code>parsePorts</code>. What happens with a line longer than <code>buf</code>? (Read the doc comment on <code>takeDelimiter</code>.)</li>
+            <li><strong>Allocating writer.</strong> Rewrite one banner test to use <code>std.Io.Writer.Allocating.init(std.testing.allocator)</code> instead of <code>.fixed</code>, and use <code>aw.written()</code> for the result. Don't forget <code>defer aw.deinit()</code>.</li>
+          </ol>
+        </section>
+
+        <section class="section section--reading" id="further-reading">
+          <h2>Further reading</h2>
+          <ul class="reading-list">
+            <li><strong>Zig 0.15.1 release notes</strong>: <a href="https://ziglang.org/download/0.15.1/release-notes.html" target="_blank" rel="noopener">https://ziglang.org/download/0.15.1/release-notes.html</a>.
+              <span class="reading-list__note">Read <em>Writergate</em> (<code>#Writergate</code>, including "Upgrading std.io.getStdOut().writer().print()"), <em>{f} Required to Call format Methods</em>, <em>New Formatted Printing Specifiers</em>, and <em>ArrayList: make unmanaged the default</em>.</span></li>
+            <li><strong>Zig 0.16.0 release notes</strong>: <a href="https://ziglang.org/download/0.16.0/release-notes.html" target="_blank" rel="noopener">https://ziglang.org/download/0.16.0/release-notes.html</a>.
+              <span class="reading-list__note">Read <em>I/O as an Interface</em> (<code>#IO-as-an-Interface</code>), <em>Juicy Main</em> (<code>#Juicy-Main</code>), <em>Environment Variables and Process Arguments Become Non-Global</em>, <em>Migration to Unmanaged Containers</em>, and <em>Removed Deprecated Implicit Root Module</em>.</span></li>
+            <li><strong>Language reference</strong>: <a href="https://ziglang.org/documentation/0.16.0/" target="_blank" rel="noopener">https://ziglang.org/documentation/0.16.0/</a>, and std docs at <a href="https://ziglang.org/documentation/0.16.0/std/" target="_blank" rel="noopener">https://ziglang.org/documentation/0.16.0/std/</a>
+            </li>
+            <li><strong>Standard library source</strong> (the best docs; read the doc comments). Paths are relative to the <code>.lib_dir</code> that <code>zig env</code> prints, for example <code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/</code>:
+              <ul>
+                <li><code>std/Io.zig</code>: the <code>Io</code> interface and its <code>VTable</code>, plus <code>Threaded</code>, <code>Evented</code>, <code>Uring</code>, <code>Kqueue</code>, <code>Dispatch</code></li>
+                <li><code>std/Io/Writer.zig</code>: <code>VTable.drain</code>, <code>flush</code>, <code>print</code>, <code>fixed</code>, <code>Allocating</code>, <code>Discarding</code></li>
+                <li><code>std/Io/Reader.zig</code>: <code>takeDelimiter</code>, <code>peek</code>, <code>take</code></li>
+                <li><code>std/Io/File/Writer.zig</code>: <code>init</code>, <code>initStreaming</code>, the <code>interface</code> field</li>
+                <li><code>std/Io/Uring.zig</code>: an <code>Io</code> implementation on io_uring (a peek at Project 1's destination, built on <code>std.os.linux.IoUring</code>)</li>
+                <li><code>std/process.zig</code>: <code>pub const Init</code> and <code>Init.Minimal</code></li>
+                <li><code>std/start.zig</code>: <code>callMain</code>, where juicy main gets its gpa, arena and <code>Io</code></li>
+                <li><code>std/array_list.zig</code>: <code>Aligned</code> (the unmanaged list), <code>.empty</code>, <code>toOwnedSlice</code>, and the deprecated <code>Managed</code></li>
+                <li><code>init/src/main.zig</code>: what <code>zig init</code> generates in 0.16, a compact tour of all of the above</li>
+              </ul>
+            </li>
+            <li><strong>In this repo</strong>: <code>projects/01-xray/STAGES.md</code> (Stage 00 contract), <code>projects/01-xray/tests/harness.zig</code> (<code>SinkWriter</code>), <code>projects/01-xray/tests/runner.zig</code> (a custom test runner using <code>std.process.Init.Minimal</code>), and <code>quest</code> (the Docker invocation).</li>
+          </ul>
+        </section>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Stage navigation">
+        <span class="stage-nav__link stage-nav__link--prev stage-nav__link--disabled" aria-disabled="true">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">Start of Project 1</span>
+        </span>
+        <a class="stage-nav__link stage-nav__link--next" href="01-hello-ring-fd.html">
+          <span class="stage-nav__dir">Next →</span>
+          <span class="stage-nav__title">Stage 01 · Hello, ring fd</span>
+        </a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="../index.html">Course home</a></p>
+  </footer>
+</body>
+</html>

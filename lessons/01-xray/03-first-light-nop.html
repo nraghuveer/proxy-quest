@@ -1,0 +1,933 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Stage 03 · First light: NOP — Proxy Quest</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/lesson.js" defer></script>
+</head>
+<body data-stage="01-xray/03">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="../index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="../index.html#project-01-xray">Project 1 · X-Ray</a></li>
+          <li aria-current="page">Stage 03</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Course stages">
+      <nav aria-label="Project 1 stages">
+        <p class="sidebar__title">Project 1 · X-Ray</p>
+        <ol class="stage-list">
+          <li class="stage-item" data-stage="01-xray/00"><a href="00-zig-catchup.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">00</span><span class="stage-name">Zig 0.16 catch-up</span></a></li>
+          <li class="stage-item" data-stage="01-xray/01"><a href="01-hello-ring-fd.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">01</span><span class="stage-name">Hello, ring fd</span></a></li>
+          <li class="stage-item" data-stage="01-xray/02"><a href="02-mapping-the-rings.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">02</span><span class="stage-name">Mapping the rings</span></a></li>
+          <li class="stage-item is-current" data-stage="01-xray/03"><a href="03-first-light-nop.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">03</span><span class="stage-name">First light: NOP</span></a></li>
+          <li class="stage-item" data-stage="01-xray/04"><a href="04-batching-and-pressure.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">04</span><span class="stage-name">Batching &amp; pressure</span></a></li>
+          <li class="stage-item" data-stage="01-xray/05"><a href="05-real-io-files-nvme.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">05</span><span class="stage-name">Real I/O: files &amp; NVMe</span></a></li>
+          <li class="stage-item" data-stage="01-xray/06"><a href="06-echo-on-the-ring.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">06</span><span class="stage-name">Echo on the ring</span></a></li>
+          <li class="stage-item" data-stage="01-xray/07"><a href="07-first-reverse-proxy.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">07</span><span class="stage-name">The first reverse proxy</span></a></li>
+          <li class="stage-item" data-stage="01-xray/08"><a href="08-xray-vision.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">08</span><span class="stage-name">X-Ray vision</span></a></li>
+        </ol>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">Stage 03</p>
+          <h1>First light: NOP</h1>
+          <p class="lead">In stage 01 you got a ring fd. In stage 02 you mapped three regions of shared memory and found the four counters that matter: SQ head, SQ tail, CQ head, CQ tail. Nothing has moved through the ring yet.</p>
+          <p class="lesson-meta"><span>Project 1 · X-Ray</span><span class="meta-time">90–120 min</span></p>
+          <ul class="chips">
+            <li class="chip">free-running u32 head/tail</li>
+            <li class="chip">release / acquire</li>
+            <li class="chip">SQE lifecycle</li>
+            <li class="chip">io_uring_enter</li>
+            <li class="chip">user_data round-trip</li>
+            <li class="chip">Observer hook</li>
+          </ul>
+        </header>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+        <section class="section section--concept" id="concept">
+          <h2>Concept</h2>
+          <p>This stage sends the first request through. It's a <code>NOP</code>, the one opcode that does nothing: the kernel reads your SQE, does no work, and posts a CQE that carries your <code>user_data</code> back. "Does nothing" is the useful part. With no file, socket or device involved, any bug you hit is in your ring code, and that ring code is what every later stage runs on: file reads, a TCP echo server, a reverse proxy.</p>
+          <p>You'll write about a dozen small functions. Most are three to five lines long. Many of those lines carry a memory-ordering decision that the tests <strong>can't check</strong>, so this lesson spends a lot of time on them.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Zig primer</p>
+            <p><a href="../primers/p4-atomics.html">Deep dive: Atomics &amp; the memory model, acquire/release on a single-producer/single-consumer ring</a></p>
+          </aside>
+
+          <h3>The lifecycle of one SQE</h3>
+          <p>This is the trip every request takes, from your code into the kernel and back. Learn this diagram well, because all later stages build on it.</p>
+
+          <pre class="diagram"> YOUR PROCESS (user space)                          KERNEL (io_uring/io_uring.c)
+ ─────────────────────────                          ────────────────────────────
+
+ ① getSqe()        sqe = &amp;sqes[sqe_tail &amp; mask]
+                   sqe_tail +%= 1          (local, private: kernel can't see it)
+        │
+ ② prepNop(sqe, 0xdeadbeef)
+                   write opcode, fd, user_data ... into shared memory
+        │
+ ③ flushSq()       observer.on_submit(sqe)  (still private, safe to read)
+                   @atomicStore(sq.tail, sqe_tail, .release) ───────┐
+        │                                                           │  "SQEs up to
+ ④ io_uring_enter(fd, to_submit, min_complete, flags) ══ syscall ═══╪═▶ tail are ready"
+                                                                    ▼
+                                                   io_submit_sqes()
+                                                     smp_load_acquire(&amp;sq.tail)
+                                                     idx = sq_array[cached_head++ &amp; mask]
+                                                     read SQE, copy user_data into the request
+                                                     run it (NOP: io_nop, res = 0)
+                                                   io_commit_sqring()
+                                                     smp_store_release(&amp;sq.head)  ──┐ "slots up
+                                                   post CQE:                        │  to head are
+                                                     cqes[tail &amp; mask] = {ud, res}  │  free again"
+                                                   io_commit_cqring()               │
+                                                     smp_store_release(&amp;cq.tail) ─┐ │
+                                                   (GETEVENTS: io_cqring_wait()   │ │
+                                                    until min_complete are ready) │ │
+                                    ◀══ return: #SQEs consumed ═══════════════════╪═╪═
+        │                                                                         │ │
+ ⑤ peekCqe()       @atomicLoad(cq.tail, .acquire) ◀──────────────────────────────┘ │
+                   cqe = &amp;cqes[cq_head &amp; mask]                                      │
+        │                                         getSqe's acquire(sq.head) ◀──────┘
+ ⑥ read cqe.user_data == 0xdeadbeef, cqe.res == 0
+        │
+ ⑦ cqeSeen(cqe)    observer.on_complete(cqe)
+                   @atomicStore(cq.head, head +% 1, .release) ──▶ kernel may reuse the slot
+</pre>
+
+          <p>Steps ① and ② are <strong>reserve and fill</strong>. They touch shared memory but tell nobody. Step ③ <strong>publishes</strong>: one store, and the kernel can now act on everything before it. Step ④ is the only syscall. Steps ⑤ to ⑦ <strong>consume</strong> the completion and hand the slot back.</p>
+          <p>The split between "reserve" (<code>getSqe</code>) and "publish" (<code>flushSq</code>) is what lets you batch. You can call <code>getSqe</code> + <code>prep</code> ten times and publish all ten with one store and one syscall. In stage 04 you'll measure what that saves.</p>
+
+          <h3>Four counters, two owners</h3>
+          <p>Each counter has exactly <strong>one writer</strong>. That rule is why io_uring needs no locks.</p>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>counter</th><th>lives in</th><th>written by</th><th>read by</th><th>you load/store it with</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>*sq.tail</code></td><td>SQ ring</td><td><strong>you</strong> (publish)</td><td>kernel</td><td><code>@atomicStore(.release)</code></td></tr>
+                <tr><td><code>*sq.head</code></td><td>SQ ring</td><td><strong>kernel</strong> (consumed)</td><td>you</td><td><code>@atomicLoad(.acquire)</code></td></tr>
+                <tr><td><code>*cq.tail</code></td><td>CQ ring</td><td><strong>kernel</strong> (posted)</td><td>you</td><td><code>@atomicLoad(.acquire)</code></td></tr>
+                <tr><td><code>*cq.head</code></td><td>CQ ring</td><td><strong>you</strong> (reaped)</td><td>kernel</td><td><code>@atomicStore(.release)</code></td></tr>
+                <tr><td><code>sq.sqe_tail</code></td><td>your struct</td><td>you</td><td>you</td><td>plain</td></tr>
+                <tr><td><code>sq.sqe_head</code></td><td>your struct</td><td>you</td><td>you</td><td>plain</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p><code>sqe_tail</code> counts SQEs you've <strong>handed out</strong>. <code>sqe_head</code> counts how many of those you've <strong>published</strong>. The shared <code>*sq.tail</code> is always equal to <code>sqe_head</code>, and <code>flushSq</code> is the only code that changes either one.</p>
+
+          <pre class="diagram">             kernel consumed      published, waiting       handed out, not yet
+             (free to reuse)      for io_uring_enter       published (private)
+          ──────────────────────┬────────────────────────┬─────────────────────┬────
+  SQ:                           │                        │                     │
+                          *sq.head                 *sq.tail            sq.sqe_tail
+                          (kernel)            == sq.sqe_head (you)        (you)
+
+  sqPending  = sqe_tail -% *sq.head    (everything the kernel hasn't eaten yet)
+  to_submit  = *sq.tail -% *sq.head    (what flushSq returns)
+</pre>
+
+          <h3>Free-running counters and the mask</h3>
+          <p>None of the four counters is ever reduced modulo the ring size. They count up forever and wrap at 2^32. To turn one into a slot index, you mask it at the moment you index:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig (shape, not a full function)
+const sqe = &amp;self.sq.sqes[self.sq.sqe_tail &amp; self.sq.mask]; // mask only here
+self.sq.sqe_tail +%= 1;                                     // store the raw count</code></pre>
+          </figure>
+
+          <p>Here is an 8-slot SQ where the kernel has consumed 2 SQEs and you've published 4 more:</p>
+
+          <div class="memory-strip" role="img" aria-label="Eight SQ slots; slots 2 to 5 hold submitted entries, head at slot 2, tail at slot 6">
+            <p class="memory-strip__label">sq ring · 8 slots</p>
+            <ol class="memory-strip__cells">
+              <li class="cell"><span class="cell__index">0</span><span class="cell__value">·</span></li>
+              <li class="cell"><span class="cell__index">1</span><span class="cell__value">·</span></li>
+              <li class="cell is-used"><span class="cell__index">2</span><span class="cell__value">sqe</span><span class="cell__mark cell__mark--head">head</span></li>
+              <li class="cell is-used"><span class="cell__index">3</span><span class="cell__value">sqe</span></li>
+              <li class="cell is-used"><span class="cell__index">4</span><span class="cell__value">sqe</span></li>
+              <li class="cell is-used"><span class="cell__index">5</span><span class="cell__value">sqe</span></li>
+              <li class="cell"><span class="cell__index">6</span><span class="cell__value">·</span><span class="cell__mark">tail</span></li>
+              <li class="cell"><span class="cell__index">7</span><span class="cell__value">·</span></li>
+            </ol>
+            <div class="memory-strip__legend"><span><i class="swatch swatch--used"></i> in flight</span><span><i class="swatch"></i> free</span></div>
+          </div>
+
+          <p>Why not store <code>tail &amp; mask</code> and save the bit-twiddling? Three reasons:</p>
+          <ol>
+            <li><strong>Full and empty must look different.</strong> With masked counters, <code>head == tail</code> means both "empty" and "8 of 8 used". Free-running counters keep the difference: <code>tail -% head</code> is 0 when empty and 8 when full.</li>
+            <li><strong>The kernel does the same subtraction.</strong> <code>io_sqring_entries()</code> computes <code>smp_load_acquire(&amp;rings-&gt;sq.tail) - ctx-&gt;cached_sq_head</code>, both unsigned, both unmasked. If you store a masked tail, the kernel works it out from numbers that don't mean what it thinks.</li>
+            <li><strong>The wrap is free.</strong> The ring size is a power of two (stage 01), so it divides 2^32. That means <code>(x +% 1) &amp; mask</code> stays continuous when <code>x</code> wraps from <code>0xFFFF_FFFF</code> to <code>0</code>. For a counter that wrapped, <code>tail -% head</code> is still correct:</li>
+          </ol>
+
+          <pre class="diagram">  head = 0xFFFF_FFFE   tail = 0x0000_0002
+
+  tail - head   in ℤ:     2 - 4294967294 = -4294967292    ✗ (u32 overflow: safety panic)
+  tail -% head  mod 2^32: 4                               ✓ (FE, FF, 00, 01 → 4 entries)
+</pre>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Write <code>-%</code> and <code>+%</code> on every counter.</strong> Plain <code>-</code> on <code>u32</code> is a checked operation in Debug and ReleaseSafe. <code>ringUsed</code> is <code>inline</code>, and the test passes comptime-known arguments, so a plain <code>tail - head</code> doesn't even reach run time: the <strong>compiler</strong> rejects it (real output in the Checkpoint). In Debug and ReleaseSafe, a counter that wraps at run time hits a safety panic. In ReleaseFast it's undefined behaviour. <code>-%</code> says what you mean: arithmetic mod 2^32.</p>
+          </aside>
+
+          <h3>What the kernel does inside <code>io_uring_enter</code></h3>
+          <p>Here is the non-SQPOLL path for a ring like yours, as of Linux 6.5 (the version Docker Desktop runs: <code>kernel 6.5.11-linuxkit</code>). Function names are from <code>io_uring/io_uring.c</code>.</p>
+          <ol>
+            <li><strong><code>SYSCALL_DEFINE6(io_uring_enter, ...)</code>.</strong> If <code>to_submit &gt; 0</code>, it takes <code>ctx-&gt;uring_lock</code> and calls <code>io_submit_sqes(ctx, to_submit)</code>.</li>
+            <li><strong><code>io_submit_sqes</code></strong> asks <code>io_sqring_entries()</code> how much is there: the acquire-loaded tail minus the kernel's <strong>own private</strong> <code>cached_sq_head</code>, clamped to <code>sq_entries</code>. It handles <code>min(to_submit, entries)</code> SQEs. The kernel never reads <code>*sq.head</code> back from shared memory. It only writes it. That's why a bogus head store from you can't confuse it, while a bogus tail store can.</li>
+            <li><strong><code>io_get_sqe</code></strong> reads <code>sq_array[cached_sq_head++ &amp; mask]</code> (the indirection array you filled with <code>array[i] = i</code> in stage 02). That value is the index of the SQE. An out-of-range index is dropped, and <code>*sq.dropped</code> is incremented.</li>
+            <li><strong><code>io_init_req</code></strong> copies fields out of the SQE, including <code>req-&gt;cqe.user_data = READ_ONCE(sqe-&gt;user_data)</code>. After this the kernel works from its own copy, not from the SQE.</li>
+            <li><strong>The op runs.</strong> <code>io_nop</code> (in <code>io_uring/nop.c</code>) is just <code>io_req_set_res(req, 0, 0); return IOU_OK;</code>. It completes <strong>inline</strong>, before the syscall returns.</li>
+            <li><strong><code>io_commit_sqring</code></strong> does <code>smp_store_release(&amp;rings-&gt;sq.head, ctx-&gt;cached_sq_head)</code>. The comment above it reads: <em>"Ensure any loads from the SQEs are done at this point, since once we write the new head, the application could write new data to them."</em></li>
+            <li><strong>Completions are flushed</strong> in <code>__io_submit_flush_completions</code>. Each CQE is written into <code>cqes[cached_cq_tail &amp; mask]</code>, and then <code>io_commit_cqring</code> does <code>smp_store_release(&amp;ctx-&gt;rings-&gt;cq.tail, ...)</code>, with the comment <em>"order cqe stores with ring update"</em>.</li>
+            <li><strong>If you passed <code>IORING_ENTER_GETEVENTS</code></strong>, the kernel calls <code>io_cqring_wait(ctx, min_complete, ...)</code> (with <code>min_complete</code> clamped to <code>cq_entries</code>), which sleeps until <code>min_complete</code> CQEs are ready. The return value is the number of SQEs consumed.</li>
+          </ol>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><strong>Under the hood: why a NOP always "completes immediately".</strong> Because <code>io_nop</code> finishes inline, by the time <code>io_uring_enter(fd, 1, 0, 0)</code> returns, the CQE is already in your CQ and <code>*cq.tail</code> has been bumped. That's why the tests can call <code>submit()</code> (no wait) and then find CQEs ready. Real I/O isn't like that: a READ that misses the page cache or a RECV with no data waiting returns from <code>io_uring_enter</code> <em>without</em> a CQE, and the CQE shows up later (posted from task_work or a worker thread). Don't let NOPs train you into assuming "submitted means completed". <code>waitCqe</code> and <code>min_complete</code> exist for the general case.</p>
+          </aside>
+
+          <h3>Memory ordering: the four handshakes</h3>
+          <p>This is the part of the stage that matters most, and the tests can't help you with it.</p>
+          <p>Your process and the kernel communicate through plain memory, with no lock. Every handoff has a <strong>writer</strong> that fills in data and then flips a counter, and a <strong>reader</strong> that sees the counter move and then reads the data. That only works if the reader is guaranteed to see the data <em>at least as new as</em> the counter. "Release" and "acquire" are the guarantee.</p>
+          <ul>
+            <li><strong><code>@atomicStore(u32, p, v, .release)</code></strong>: every read and write <em>before</em> this store in program order becomes visible before the store itself.</li>
+            <li><strong><code>@atomicLoad(u32, p, .acquire)</code></strong>: every read and write <em>after</em> this load in program order happens after the load.</li>
+            <li>A release store and an acquire load <strong>of the same location</strong> pair up. If the acquire load sees the value the release store wrote, everything before the store <em>happens-before</em> everything after the load.</li>
+          </ul>
+          <p>The kernel's side of each pairing is in the comment at the very top of <code>io_uring/io_uring.c</code>. It's worth reading in full. The key sentences:</p>
+          <blockquote>
+            <p><em>"After the application reads the CQ ring tail, it must use an appropriate smp_rmb() to pair with the smp_wmb() the kernel uses before writing the tail (using smp_load_acquire to read the tail will do). It also needs a smp_mb() before updating CQ head [...] (smp_store_release to store head will do). [...] the application must use an appropriate smp_wmb() before writing the SQ tail [...] (smp_store_release to store the tail will do). And it needs a barrier ordering the SQ head load before writing new SQ entries (smp_load_acquire to read head will do)."</em></p>
+          </blockquote>
+
+          <p>That's four handshakes, two per ring:</p>
+
+          <pre class="diagram"> SUBMISSION: you write data, kernel reads it
+ ───────────────────────────────────────────
+   you                                         kernel
+   sqe.opcode = NOP          ┐
+   sqe.fd     = -1           │ program order
+   sqe.user_data = 0xdead    ┘
+   store(sq.tail, 1, RELEASE) ═══ pairs ═══▶ smp_load_acquire(&amp;sq.tail) == 1
+                                                 │ happens-before
+                                                 ▼
+                                             READ_ONCE(sqe-&gt;user_data) == 0xdead ✓
+
+ SLOT REUSE: kernel finished reading, you may overwrite
+ ───────────────────────────────────────────────────
+                                             ... loads from the SQE ...
+   load(sq.head, ACQUIRE) == 1 ◀═══ pairs ═══ smp_store_release(&amp;sq.head, 1)
+       │ happens-before
+       ▼
+   getSqe() hands slot 0 out again; prep overwrites it ✓ (the kernel is done reading it)
+
+ COMPLETION: kernel writes data, you read it
+ ───────────────────────────────────────────
+                                             cqe-&gt;user_data = 0xdead
+                                             cqe-&gt;res = 0
+   load(cq.tail, ACQUIRE) == 1 ◀═══ pairs ═══ smp_store_release(&amp;cq.tail, 1)
+       │ happens-before
+       ▼
+   cqe.user_data == 0xdead ✓
+
+ CQ SLOT RETURN: you finished reading, kernel may overwrite
+ ──────────────────────────────────────────────────────
+   x = cqe.user_data          ┐ program order
+   observer.on_complete(cqe)  ┘
+   store(cq.head, 1, RELEASE) ═══ pairs ═══▶ kernel reads cq.head to compute free slots
+                                                 ▼
+                                             cqes[0] = next completion ✓ (you already read it)
+</pre>
+
+          <p>The rule of thumb: <strong>store your own counter with release, load the kernel's counter with acquire.</strong> <code>*sq.flags</code> is kernel-written too, so load it with acquire as well (stage 04 uses it). Your local <code>sqe_tail</code>/<code>sqe_head</code> and your own read of <code>*cq.head</code> need no atomics, because only you ever write them.</p>
+
+          <h4>What actually goes wrong on arm64 (your Mac) and x86</h4>
+          <p>Here is what Zig 0.16 emits for these three functions, compiled with <code>-O ReleaseFast</code>:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">/tmp/o.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// /tmp/o.zig (a scratch file)
+export fn publish(tail: *u32, v: u32) void { @atomicStore(u32, tail, v, .release); }
+export fn publishPlain(tail: *volatile u32, v: u32) void { tail.* = v; }
+export fn readTail(tail: *u32) u32 { return @atomicLoad(u32, tail, .acquire); }</code></pre>
+          </figure>
+
+          <pre class="diagram">                   aarch64-linux-musl          x86_64-linux-musl
+ publish (release)  stlr w1, [x0]               mov dword ptr [rdi], esi
+ publishPlain       str  w1, [x0]               mov dword ptr [rdi], esi
+ readTail (acquire) ldar w0, [x0]               mov eax, dword ptr [rdi]
+</pre>
+
+          <p>On <strong>x86</strong> all three are an ordinary <code>mov</code>. x86 is <strong>TSO</strong> (total store order): the hardware never lets a store become visible before an earlier store, and never lets a load move ahead of an earlier load. Release and acquire come for free in the hardware, and the only thing the atomic adds is a <strong>compiler</strong> barrier.</p>
+          <p>On <strong>arm64</strong> they're different instructions. ARMv8 is weakly ordered. With a plain <code>str</code>, the core may make the tail store visible to another core <em>before</em> the stores to the SQE fields: store buffers drain in any order, and cache lines arrive whenever they arrive. <code>stlr</code> (store-release) forbids that. Similarly, a plain <code>ldr</code> of the CQ tail followed by <code>ldr</code> of <code>cqe.user_data</code> may run the second load first (out-of-order or speculative execution), so you can see the new tail together with a stale CQE. <code>ldar</code> (load-acquire) forbids that.</p>
+          <p>Concretely, here is what each missing ordering could cost you:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>you forget...</th><th>what can happen</th><th>where it can bite</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>release on SQ tail</td><td>kernel sees tail = N+1 but reads an SQE with an old opcode, fd or <code>user_data</code></td><td>arm64 hardware with SQPOLL (kernel thread on another core); compiler reordering anywhere</td></tr>
+                <tr><td>acquire on CQ tail</td><td>you see the new tail and read a stale <code>user_data</code>/<code>res</code> from the slot</td><td>arm64 whenever a CQE is posted from another core (io-wq workers, SQPOLL, ...); compiler hoisting anywhere</td></tr>
+                <tr><td>release on CQ head</td><td>kernel reuses the slot while your read of it is still in flight, so you read the <em>next</em> completion's data</td><td>arm64 with completions arriving from another core</td></tr>
+                <tr><td>acquire on SQ head</td><td>your writes into a recycled SQE become visible before the kernel's reads of the old one finished</td><td>arm64 with SQPOLL</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p><strong>Why the tests can't catch this.</strong> In this course's ring (no SQPOLL), the kernel's half of the submission handshake runs <strong>on your own thread, inside your own syscall</strong>. A single CPU always sees its own program order, and the syscall boundary orders everything anyway. NOP completions are posted inline in that same syscall, so the completion handshakes run on one core as well. A missing barrier simply has no second core to race with. Even when there is one (stage 05+ real I/O completing elsewhere), the window is a handful of nanoseconds. On x86 the hardware hides the bug entirely. You could ship a ring with every barrier missing, pass every test here, and then see one corrupted CQE a week in production on a Graviton box with SQPOLL. Write the orderings because the protocol requires them, not because a test tells you to.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>The compiler can break you on every architecture.</strong> If you write the tail as <code>self.sq.tail.* = self.sq.sqe_tail;</code> through a plain <code>*u32</code>, LLVM is allowed to reorder that store with your SQE field stores (different addresses, no data dependency), or to fold it into a later store. A plain <code>while (self.cq.tail.* == head) {}</code> spin may be compiled to load the tail <strong>once</strong> and loop forever. Atomics with an explicit ordering tell the optimizer "this location is shared, keep the order". They are not just "hardware stuff for ARM".</p>
+          </aside>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p><strong>Isn't the syscall itself a barrier?</strong> For the compiler, yes: <code>linux.io_uring_enter</code> ends in <code>syscall6</code>, an <code>asm volatile ("svc #0" ...)</code> with a <code>.{ .memory = true }</code> clobber (<code>std/os/linux/aarch64.zig</code>), so stores can't be moved across it. For the CPU, entering the kernel on the same core is also ordered. This is why liburing gets away with slightly relaxed orderings in a few places. We still use release and acquire consistently. It costs nothing on x86 and next to nothing on arm64, it's what the kernel comment asks for, and it stays correct when you turn on SQPOLL in Project 5, where there's <strong>no</strong> syscall between your tail store and the kernel's load.</p>
+          </aside>
+
+          <h3><code>user_data</code>: a 64-bit luggage tag</h3>
+          <p>The kernel never interprets <code>sqe.user_data</code>. It copies it into the request (<code>req-&gt;cqe.user_data = READ_ONCE(sqe-&gt;user_data)</code>) and back out into the CQE. It's how you match a completion to whatever you asked for, because <strong>completions are not guaranteed to arrive in submission order</strong>. NOPs happen to come back in order (each one completes inline, one after the other), and the tests rely on that. A fast cached read, on the other hand, can easily overtake a slow network RECV.</p>
+          <p>In stage 06 you'll pack <code>(connection_index &lt;&lt; 8) | op</code> into it. In stage 08 you'll use it as a key for latency timestamps. Today it's just <code>0xdeadbeef</code>, and if it comes back intact your ring works.</p>
+
+          <h3>Decoding <code>cqe.res</code></h3>
+          <p><code>cqe.res</code> follows the same convention as a raw syscall return: <code>&gt;= 0</code> is a result (bytes, an fd, 0 for a NOP), and <code>-errno</code> is a failure. The difference is that it's an <strong><code>i32</code></strong>, while <code>sys.unwrap</code> from stage 01 takes a <code>usize</code>. If you <code>@bitCast</code> an <code>i32 = -22</code> into a <code>u32</code>, then widen that to <code>usize</code>, you get <code>4294967274</code>, which looks like a perfectly good byte count. You need to sign-extend first: <code>i32 → isize</code> (a normal coercion that keeps the sign), then <code>isize → usize</code> (<code>@bitCast</code>). <code>-22</code> becomes <code>0xFFFF_FFFF_FFFF_FFEA</code>, and <code>unwrap</code> recognises that as an error.</p>
+
+          <h3>The Observer hook</h3>
+          <p><code>ring.zig</code> ships a pre-supplied type:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig (pre-supplied)
+pub const Observer = struct {
+    ctx: *anyopaque,
+    on_submit: *const fn (ctx: *anyopaque, sqe: *const Sqe, now_ns: u64) void,
+    on_complete: *const fn (ctx: *anyopaque, cqe: *const Cqe, now_ns: u64) void,
+};</code></pre>
+          </figure>
+
+          <p>It's a hand-rolled interface (a context pointer plus function pointers, the same shape as <code>std.mem.Allocator</code> and <code>std.Io</code>). <code>Ring.observer</code> is <code>?Observer</code>, and when it's set your ring must call:</p>
+          <ul>
+            <li><strong><code>on_submit</code> once per SQE, inside <code>flushSq</code>, for exactly the SQEs this flush publishes</strong> (<code>sqe_head .. sqe_tail</code>), before the release store of the tail. Before the tail store the SQE is still private to you, so it's safe to read. After the store, the kernel owns it.</li>
+            <li><strong><code>on_complete</code> once per CQE, inside <code>cqeSeen</code>, before <code>cqAdvance(1)</code>.</strong> Before the head store the slot is yours. After it, the kernel may overwrite it with the next completion, and the observer would read garbage.</li>
+          </ul>
+          <p>The tests depend on this hook: the stage 03 <code>Spy</code> counts calls, the stage 06/07 <code>SendChecker</code> checks that every SEND you publish carries <code>MSG.NOSIGNAL</code>, and stage 08's <code>xray.Stats</code> timestamps <code>on_submit</code>/<code>on_complete</code> per <code>user_data</code> to build latency histograms. Get the "exactly once, at publish time" semantics right now, or those later tests will report weird numbers.</p>
+          <p>Get <code>now_ns</code> from <code>sys.nowNs()</code> (pre-supplied, <code>CLOCK_MONOTONIC</code>). Read the clock <strong>once per flush</strong>, and only if an observer is attached, so an uninstrumented ring pays nothing.</p>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><strong>Under the hood: "submitted" vs "published".</strong> The kernel has no idea when you called <code>getSqe</code>. The first moment the request exists for the kernel is your tail store, and the first moment it can start is inside <code>io_uring_enter</code>. That's why the observer fires at flush time: in stage 08, "latency" means publish → reap, and including your own prep time would blame the kernel for user-space work.</p>
+          </aside>
+        </section>
+
+        <section class="section section--goal" id="goal">
+          <h2>Goal</h2>
+          <p class="lead">By the end of this stage:</p>
+          <ul>
+            <li>A NOP with <code>user_data = 0xdead_beef</code> goes out through your SQ and comes back through your CQ with the same <code>user_data</code> and <code>res = 0</code>.</li>
+            <li>1000 NOPs pass through a 4-entry ring, so every counter wraps around the ring 250 times, and all four shared counters read exactly 1000.</li>
+            <li>Every shared counter access uses the right ordering, even though no test can tell.</li>
+            <li><code>ring.observer</code> sees every published SQE and every consumed CQE exactly once.</li>
+          </ul>
+          <p><code>./quest test 03</code> goes green (stages 00 to 03).</p>
+        </section>
+
+        <section class="section section--task" id="your-task">
+          <h2>Your task</h2>
+          <p>Files: <strong><code>projects/01-xray/src/ring.zig</code></strong> and <strong><code>projects/01-xray/src/ops.zig</code></strong>. Tests: <code>projects/01-xray/tests/stage03.zig</code>. Implement in this order. The tests run in roughly this order too, and the runner stops at the first <code>TODO</code> it hits.</p>
+
+          <h3>1. <code>ringUsed</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub inline fn ringUsed(head: u32, tail: u32) u32</code></pre>
+          </figure>
+          <p>Entries between a free-running <code>head</code> and <code>tail</code>. <strong>Test:</strong> <code>ringUsed is wrap-safe</code>: <code>(0, 0) → 0</code>, <code>(3, 7) → 4</code>, <code>(0xFFFF_FFFE, 2) → 4</code>, <code>(0xFFFF_FFFF, 0) → 1</code>.</p>
+
+          <h3>2. <code>cqeResult</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn cqeResult(cqe: *const Cqe) sys.Error!u32</code></pre>
+          </figure>
+          <p>Sign-extend <code>cqe.res</code> and reuse <code>sys.unwrap</code>, then narrow to <code>u32</code>. <strong>Test:</strong> <code>cqeResult decodes res</code>: <code>5 → 5</code>, <code>0 → 0</code>, <code>-22 → error.InvalidArgument</code>, <code>-9 → error.BadFileDescriptor</code>.</p>
+
+          <h3>3. <code>prepNop</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ops.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ops.zig
+pub fn prepNop(sqe: *Sqe, user_data: u64) void</code></pre>
+          </figure>
+          <p>Zero the <strong>whole</strong> SQE, then set <code>opcode = .NOP</code>, <code>fd = -1</code> and <code>user_data</code>. <strong>Test:</strong> <code>prepNop overwrites every field of a dirty SQE</code> fills an SQE with <code>0xAA</code> bytes and checks all 14 fields. Don't use the <code>prep_*</code> methods on <code>io_uring_sqe</code> (course rule, and note that <code>prep_nop</code> there sets <code>fd = 0</code>, not <code>-1</code>).</p>
+
+          <h3>4. <code>Ring.getSqe</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn getSqe(self: *Ring) ?*Sqe</code></pre>
+          </figure>
+          <p>Acquire-load <code>*sq.head</code>. If <code>sqe_tail -% head &gt;= entries</code>, the SQ is full: return <code>null</code>. Otherwise return <code>&amp;sqes[sqe_tail &amp; mask]</code> and bump <code>sqe_tail</code> (wrapping). <strong>Do not touch <code>*sq.tail</code>.</strong> <strong>Test:</strong> <code>getSqe hands out consecutive slots without publishing them</code>: two calls give <code>&amp;sqes[0]</code> and <code>&amp;sqes[1]</code>, <code>sqe_tail == 2</code>, shared tail still 0.</p>
+
+          <h3>5. <code>Ring.flushSq</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn flushSq(self: *Ring) u32</code></pre>
+          </figure>
+          <p>If <code>sqe_tail != sqe_head</code>: call <code>observer.on_submit</code> for each SQE in <code>sqe_head .. sqe_tail</code> (masked when indexing, if an observer is set), set <code>sqe_head = sqe_tail</code>, then release-store <code>sqe_tail</code> into <code>*sq.tail</code>. Always return <code>sqe_tail -% acquire(*sq.head)</code>, the number of SQEs sitting in the SQ for the kernel. <strong>Tests:</strong> <code>flushSq publishes the tail</code> (returns 2, shared tail 2, <code>sqe_head</code> 2, a second flush still returns 2 because nothing was consumed, head still 0) and <code>flushSq and cqeSeen report to ring.observer</code> (2 <code>on_submit</code> calls after the first flush, still 2 after a second flush, last <code>user_data</code> 11).</p>
+
+          <h3>6. <code>Ring.submitAndWait</code> (and <code>Ring.cqOverflowFlag</code>, early)</h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn submitAndWait(self: *Ring, wait_nr: u32) sys.Error!u32
+pub fn cqOverflowFlag(self: *Ring) bool   // officially stage 04, but you'll need it now</code></pre>
+          </figure>
+          <p><code>to_submit = flushSq()</code>. If <code>to_submit == 0 and wait_nr == 0</code> and the overflow flag is clear, return 0 <strong>without</strong> a syscall. Otherwise call <code>sys.enter(fd, to_submit, wait_nr, flags)</code>, where <code>flags</code> has <code>linux.IORING_ENTER_GETEVENTS</code> if <code>wait_nr &gt; 0</code> or the overflow flag is set. Retry on <code>error.Interrupted</code>. Increment <code>enter_calls</code> once per <code>io_uring_enter</code> you make (stage 04 counts them). Return what <code>enter</code> returns: the number of SQEs consumed.</p>
+          <p><code>cqOverflowFlag</code> is one line: acquire-load <code>*sq.flags</code> and test <code>linux.IORING_SQ_CQ_OVERFLOW</code>. Stage 04 explains the overflow mechanism itself.</p>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Don't call a stub from a finished function.</strong> STAGES.md's <code>submitAndWait</code> checks the overflow flag, but <code>cqOverflowFlag</code> is a stage 04 stub. If you call it as is, the stage 03 tests die in <code>first light</code> with <code>TODO(stage 04): Ring.cqOverflowFlag</code> (see the Checkpoint). Either implement <code>cqOverflowFlag</code> now (recommended, it's one line), or leave the overflow part out of <code>submitAndWait</code> until stage 04. If you leave it out, remember to add it back, or the stage 04 overflow test will catch you.</p>
+          </aside>
+
+          <h3>7. <code>Ring.submit</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn submit(self: *Ring) sys.Error!u32</code></pre>
+          </figure>
+          <p><code>submitAndWait(0)</code>. <strong>Test:</strong> <code>first light</code> checks that <code>submit()</code> returns 1 and that the kernel's <code>*sq.head</code> is 1 afterwards.</p>
+
+          <h3>8. <code>Ring.peekCqe</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn peekCqe(self: *Ring) ?*Cqe</code></pre>
+          </figure>
+          <p>Acquire-load <code>*cq.tail</code>. Compare it with your own head (<code>self.cq.head.*</code>, a plain read is fine because only you write it). Equal means empty, so return <code>null</code>. Otherwise return <code>&amp;cqes[head &amp; mask]</code>. Don't consume anything. <strong>Test:</strong> <code>peekCqe is null on an empty CQ</code>.</p>
+
+          <h3>9. <code>Ring.cqAdvance</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn cqAdvance(self: *Ring, n: u32) void</code></pre>
+          </figure>
+          <p>Release-store <code>head +% n</code> into <code>*cq.head</code>. No observer call here. <strong>Test:</strong> <code>cqAdvance(n) moves the head by n</code> (head 3 after <code>cqAdvance(3)</code>, the 4th CQE still peekable with <code>user_data</code> 3).</p>
+
+          <h3>10. <code>Ring.cqeSeen</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn cqeSeen(self: *Ring, cqe: *Cqe) void</code></pre>
+          </figure>
+          <p><code>observer.on_complete(ctx, cqe, sys.nowNs())</code> if an observer is set, <strong>then</strong> <code>cqAdvance(1)</code>. <strong>Tests:</strong> <code>first light</code> (cq head 1 after <code>cqeSeen</code>, <code>peekCqe</code> null afterwards), and the observer test (2 <code>on_complete</code> calls, last <code>user_data</code> 11).</p>
+
+          <h3>11. <code>Ring.waitCqe</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn waitCqe(self: *Ring) sys.Error!*Cqe</code></pre>
+          </figure>
+          <p>Loop: if <code>peekCqe()</code> has one, return it. Otherwise <code>submitAndWait(1)</code> and try again. <strong>Tests:</strong> <code>waitCqe submits pending SQEs itself</code> (an un-submitted NOP plus <code>waitCqe</code> must return, guarded by a 5 s watchdog), <code>submitAndWait(n) returns with n completions ready</code> (3 NOPs in order), and <code>1000 NOPs through a 4-entry ring</code> (shared SQ tail, SQ head and CQ head all exactly 1000).</p>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>The masked-tail bug passes 1000 round trips.</strong> If <code>flushSq</code> stores <code>sqe_tail &amp; mask</code>, all 1000 NOPs still come back with the right <code>user_data</code>, and only the final counter check fails (<code>shared sq tail: expected 1000, got 0</code>). Why does the loop survive? The kernel counts from its private <code>cached_sq_head</code> and only ever handles <code>min(to_submit, tail -% cached_head)</code> SQEs. Your <code>to_submit</code> is 1, and the slot it reads (<code>cached_head &amp; mask</code>) happens to be the right one. But after 4 NOPs, with <code>cached_head = 4</code> and your tail stuck at <code>0..3</code>, the kernel's <code>io_sqring_entries()</code> sees <code>0 - 4 = 0xFFFF_FFFC</code> entries, clamped to <code>sq_entries</code>. Pass a larger <code>to_submit</code> and it would happily run stale SQEs. Counters are free-running. Always.</p>
+          </aside>
+        </section>
+
+        <section class="section section--hints" id="hints">
+          <h2>Hints</h2>
+          <p>Try each function on your own first. Each tier gives away a little more.</p>
+
+          <h3>ringUsed</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: ringUsed</summary>
+              <div class="hint__body">
+                <p>Unsigned subtraction already does the right thing modulo 2^32, as long as Zig lets it wrap.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: ringUsed</summary>
+              <div class="hint__body">
+                <p>Zig has wrapping variants of the arithmetic operators: <code>+%</code>, <code>-%</code>, <code>*%</code>. Plain <code>-</code> traps on underflow (and, with <code>inline</code> plus comptime arguments, fails to compile).</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: ringUsed</summary>
+              <div class="hint__body">
+                <p>One expression: <code>tail</code>, the wrapping-minus operator, <code>head</code>.</p>
+              </div>
+            </details>
+          </div>
+
+          <h3>cqeResult</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: cqeResult</summary>
+              <div class="hint__body">
+                <p><code>sys.unwrap</code> already maps every errno you care about. Your only job is to get <code>cqe.res</code> into the form <code>unwrap</code> expects, so that negative values stay in the top 4095 values of <code>usize</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: cqeResult</summary>
+              <div class="hint__body">
+                <p>Widen first, reinterpret second. Assigning an <code>i32</code> to an <code>isize</code> variable is a sign-preserving coercion. Then <code>@bitCast</code> the <code>isize</code> to <code>usize</code> and pass it to <code>sys.unwrap</code>. The success value fits in 32 bits, so <code>@intCast</code> it to <code>u32</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: cqeResult</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/ring.zig
+pub fn cqeResult(cqe: *const Cqe) sys.Error!u32 {
+    const wide: isize = cqe.res;            // sign-extend (-22 stays -22)
+    return @intCast(try sys.unwrap(/* reinterpret wide as usize */));
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>prepNop</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: prepNop</summary>
+              <div class="hint__body">
+                <p>The test fills the SQE with <code>0xAA</code> bytes before calling you. Setting four fields leaves ten fields of garbage, and in real code those slots hold whatever the previous request left behind.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: prepNop</summary>
+              <div class="hint__body">
+                <p><code>std.mem.zeroes(Sqe)</code> builds an all-zero value of any extern struct. Assign it through the pointer, then set the three fields a NOP needs. <code>opcode</code> is the enum <code>linux.IORING_OP</code>, so <code>.NOP</code> works. Later stages need the same zero-then-set step for every op, so a private <code>reset(sqe, op, fd, user_data)</code> helper in <code>ops.zig</code> will pay off.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: prepNop</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/ops.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/ops.zig
+fn reset(sqe: *Sqe, op: linux.IORING_OP, fd: linux.fd_t, user_data: u64) void {
+    sqe.* = std.mem.zeroes(Sqe);
+    // set opcode, fd, user_data
+}
+
+pub fn prepNop(sqe: *Sqe, user_data: u64) void {
+    reset(sqe, /* op */, /* fd */, user_data);
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>getSqe</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: getSqe</summary>
+              <div class="hint__body">
+                <p>Two questions: "is there room?" (compare against the kernel's head) and "which slot?" (your local tail, masked). Which counter is kernel-written, so it needs an acquire load?</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: getSqe</summary>
+              <div class="hint__body">
+                <ol>
+                  <li><code>const head = @atomicLoad(u32, self.sq.head, .acquire);</code></li>
+                  <li>If <code>ringUsed(head, self.sq.sqe_tail) &gt;= self.sq.entries</code>, return <code>null</code>.</li>
+                  <li>Take a pointer to <code>self.sq.sqes[self.sq.sqe_tail &amp; self.sq.mask]</code>.</li>
+                  <li><code>self.sq.sqe_tail +%= 1;</code> and return the pointer.</li>
+                </ol>
+                <p>Don't zero the SQE here. The <code>prep*</code> helpers do that.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: getSqe</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/ring.zig
+pub fn getSqe(self: *Ring) ?*Sqe {
+    const head = @atomicLoad(u32, self.sq.head, /* ordering? */);
+    if (ringUsed(head, self.sq.sqe_tail) &gt;= self.sq.entries) return null;
+    const sqe = &amp;self.sq.sqes[/* masked local tail */];
+    self.sq.sqe_tail +%= 1;
+    return sqe;
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>flushSq</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: flushSq</summary>
+              <div class="hint__body">
+                <p>Three jobs in a fixed order: tell the observer, remember what you published, publish. And the return value is computed whether or not there was anything new.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: flushSq</summary>
+              <div class="hint__body">
+                <ul>
+                  <li>Guard everything except the return with <code>if (self.sq.sqe_tail != self.sq.sqe_head)</code>.</li>
+                  <li>Inside, <code>if (self.observer) |o|</code>: read <code>const now = sys.nowNs();</code> once, then walk <code>var i = self.sq.sqe_head; while (i != self.sq.sqe_tail) : (i +%= 1)</code> and call <code>o.on_submit(o.ctx, &amp;self.sq.sqes[i &amp; self.sq.mask], now)</code>. Use <code>!=</code> rather than <code>&lt;</code>, because <code>&lt;</code> breaks across the wrap.</li>
+                  <li><code>self.sq.sqe_head = self.sq.sqe_tail;</code>, then <code>@atomicStore(u32, self.sq.tail, self.sq.sqe_tail, .release);</code>. The release store comes <strong>last</strong>, because it's the moment the kernel may take ownership.</li>
+                  <li>Return <code>ringUsed(@atomicLoad(u32, self.sq.head, .acquire), self.sq.sqe_tail)</code>.</li>
+                </ul>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: flushSq</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/ring.zig
+pub fn flushSq(self: *Ring) u32 {
+    if (self.sq.sqe_tail != self.sq.sqe_head) {
+        if (self.observer) |o| {
+            const now = sys.nowNs();
+            var i = self.sq.sqe_head;
+            while (i != self.sq.sqe_tail) : (i +%= 1) {
+                o.on_submit(o.ctx, /* the SQE at i, masked */, now);
+            }
+        }
+        self.sq.sqe_head = self.sq.sqe_tail;
+        @atomicStore(u32, self.sq.tail, self.sq.sqe_tail, /* ordering? */);
+    }
+    return ringUsed(/* acquire-load the kernel's head */, self.sq.sqe_tail);
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>submitAndWait</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: submitAndWait</summary>
+              <div class="hint__body">
+                <p>The whole point of this function is to <em>avoid</em> syscalls you don't need. When is entering the kernel pointless? And when does the kernel need <code>GETEVENTS</code> to do anything for you?</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: submitAndWait</summary>
+              <div class="hint__body">
+                <ol>
+                  <li><code>const to_submit = self.flushSq();</code> and <code>const overflow = self.cqOverflowFlag();</code>.</li>
+                  <li>Early out: <code>to_submit == 0 and wait_nr == 0 and !overflow</code> returns 0.</li>
+                  <li><code>flags = IORING_ENTER_GETEVENTS</code> if <code>wait_nr &gt; 0 or overflow</code>, else 0.</li>
+                  <li><code>while (true)</code>: <code>self.enter_calls += 1;</code> then <code>return sys.enter(...) catch |err| switch (err) { error.Interrupted =&gt; continue, else =&gt; return err };</code></li>
+                </ol>
+                <p>Why is retrying with the same <code>to_submit</code> safe? In <code>io_uring_enter</code>, if anything was submitted the syscall returns that count and swallows a wait error such as EINTR (<code>if (!ret) ret = ret2;</code>). So <code>-EINTR</code> only reaches you when nothing was consumed.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: submitAndWait</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/ring.zig
+pub fn submitAndWait(self: *Ring, wait_nr: u32) sys.Error!u32 {
+    const to_submit = self.flushSq();
+    const overflow = self.cqOverflowFlag();
+    if (/* nothing to submit, nothing to wait for, no overflow */) return 0;
+    var flags: u32 = 0;
+    if (/* waiting, or overflow backlog to flush */) flags |= linux.IORING_ENTER_GETEVENTS;
+    while (true) {
+        self.enter_calls += 1;
+        return sys.enter(self.fd, to_submit, wait_nr, flags) catch |err| switch (err) {
+            error.Interrupted =&gt; continue,
+            else =&gt; return err,
+        };
+    }
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>peekCqe, cqAdvance, cqeSeen</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: peekCqe, cqAdvance, cqeSeen</summary>
+              <div class="hint__body">
+                <p>These three are mirror images of <code>getSqe</code>/<code>flushSq</code>, with the roles swapped: on the CQ, the kernel writes the tail and you write the head.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: peekCqe, cqAdvance, cqeSeen</summary>
+              <div class="hint__body">
+                <ul>
+                  <li><code>peekCqe</code>: plain-read your head, acquire-load the tail, <code>if (head == tail) return null;</code>, otherwise return <code>&amp;self.cq.cqes[head &amp; self.cq.mask]</code>.</li>
+                  <li><code>cqAdvance</code>: <code>@atomicStore(u32, self.cq.head, self.cq.head.* +% n, .release);</code></li>
+                  <li><code>cqeSeen</code>: <code>if (self.observer) |o| o.on_complete(o.ctx, cqe, sys.nowNs());</code> then <code>self.cqAdvance(1);</code>. Observer first: once the head moves, the slot is no longer yours.</li>
+                </ul>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: peekCqe, cqAdvance, cqeSeen</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/ring.zig
+pub fn peekCqe(self: *Ring) ?*Cqe {
+    const head = self.cq.head.*;                                  // ours: plain read
+    const tail = @atomicLoad(u32, self.cq.tail, /* ordering? */); // kernel's
+    if (head == tail) return null;
+    return &amp;self.cq.cqes[/* masked head */];
+}</code></pre>
+                </figure>
+                <p><code>cqAdvance</code> and <code>cqeSeen</code> are one and two lines respectively. Write them from Hint 2.</p>
+              </div>
+            </details>
+          </div>
+
+          <h3>waitCqe</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: waitCqe</summary>
+              <div class="hint__body">
+                <p>You already have both halves: one function that looks without blocking, and one that enters the kernel and waits for at least one completion.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: waitCqe</summary>
+              <div class="hint__body">
+                <p><code>while (true) { if (self.peekCqe()) |cqe| return cqe; _ = try self.submitAndWait(1); }</code>. Check first and enter second: if a CQE is already there, you save a syscall. Loop rather than returning after one wait, because a wait can come back early (a signal while <code>to_submit &gt; 0</code>, see the <code>submitAndWait</code> hints).</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: waitCqe</summary>
+              <div class="hint__body">
+                <p>Hint 2 <em>is</em> the function. If the <code>waitCqe submits pending SQEs itself</code> test times out, your <code>submitAndWait(1)</code> is probably returning early without entering the kernel (check the early-out condition), or entering without <code>IORING_ENTER_GETEVENTS</code>.</p>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section section--checkpoint" id="checkpoint">
+          <h2>Checkpoint</h2>
+
+          <h3>What a stub looks like</h3>
+          <p>Once stages 00 to 02 pass, the first run of stage 03 stops at the first TODO:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest test 03</span></span>
+<span class="term-line">...</span>
+<span class="term-line">── stage 03 — First light: NOP ──</span>
+<span class="term-line term-fail">  ✗ ringUsed is wrap-safe</span>
+<span class="term-line term-dim">      TODO(stage 03): ring.ringUsed: wrapping tail - head</span>
+<span class="term-line term-dim">      This function is still a stub. Implement it (see the lesson and STAGES.md), then re-run.</span>
+
+
+<span class="term-line">Summary</span>
+<span class="term-line term-pass">  ✓ stage 00 — Zig 0.16 catch-up</span>
+<span class="term-line term-pass">  ✓ stage 01 — Hello, ring fd</span>
+<span class="term-line term-pass">  ✓ stage 02 — Mapping the rings</span>
+<span class="term-line term-fail">  ✗ stage 03 — First light: NOP</span>
+
+<span class="term-line">Stage 03 needs work. Fix it and run ./quest test 03 again.</span></code></pre>
+          </div>
+
+          <h3>Three failures you might meet on the way</h3>
+          <p>Plain <code>-</code> in <code>ringUsed</code> is caught at <strong>compile time</strong> (the call is <code>inline</code> with comptime arguments; your line numbers will differ):</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest test 03</span></span>
+<span class="term-line">building test binaries...</span>
+<span class="term-line">...</span>
+<span class="term-line">src/ring.zig:93:17: error: overflow of integer type 'u32' with value '-4294967292'</span>
+<span class="term-line">    return tail - head;</span>
+<span class="term-line">           ~~~~~^~~~~~</span>
+<span class="term-line">tests/stage03.zig:16:79: note: called inline here</span>
+<span class="term-line">...</span>
+<span class="term-line term-fail">✗ build failed: fix the compile errors above, then run ./quest test 03 again.</span></code></pre>
+          </div>
+
+          <p><code>submitAndWait</code> calls the still-stubbed <code>cqOverflowFlag</code>:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest test 03</span></span>
+<span class="term-line">...</span>
+<span class="term-line term-pass">  ✓ flushSq publishes the tail</span>
+<span class="term-line term-fail">  ✗ first light: a NOP comes back with its user_data</span>
+<span class="term-line term-dim">      TODO(stage 04): Ring.cqOverflowFlag: acquire-load sq flags &amp; IORING_SQ_CQ_OVERFLOW</span>
+<span class="term-line term-dim">      This function is still a stub. Implement it (see the lesson and STAGES.md), then re-run.</span></code></pre>
+          </div>
+
+          <p><code>flushSq</code> stores a masked tail. Everything else passes:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest test 03</span></span>
+<span class="term-line">...</span>
+<span class="term-line term-pass">  ✓ submitAndWait(n) returns with n completions ready</span>
+<span class="term-line term-fail">  ✗ 1000 NOPs through a 4-entry ring (free-running counters)</span>
+<span class="term-line term-dim">      shared sq tail: expected 1000, got 0</span>
+<span class="term-line term-dim">      hint: store the free-running counter, never tail &amp; mask</span>
+<span class="term-line term-pass">  ✓ cqAdvance(n) moves the head by n</span>
+<span class="term-line term-pass">  ✓ flushSq and cqeSeen report to ring.observer</span>
+
+<span class="term-line term-dim">  11 passed, 0 skipped, 1 failed</span></code></pre>
+          </div>
+
+          <h3>Passing</h3>
+          <div class="checkpoint-card">
+            <p class="checkpoint-card__label">Run the checkpoint</p>
+            <div class="checkpoint-card__command"><span class="term-prompt">$</span>./quest test 03</div>
+            <div class="checkpoint-card__passing">
+              <p>Passing looks like:</p>
+              <div class="terminal" role="region" aria-label="Example terminal output">
+                <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+                <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest test 03</span></span>
+<span class="term-line">Proxy Quest · 01-xray · stages 00..03 · docker (aarch64-linux-musl)</span>
+
+<span class="term-line">building test binaries...</span>
+<span class="term-line">...</span>
+
+<span class="term-line">── stage 03 — First light: NOP ──</span>
+<span class="term-line term-pass">  ✓ ringUsed is wrap-safe</span>
+<span class="term-line term-pass">  ✓ cqeResult decodes res</span>
+<span class="term-line term-pass">  ✓ prepNop overwrites every field of a dirty SQE</span>
+<span class="term-line term-pass">  ✓ getSqe hands out consecutive slots without publishing them</span>
+<span class="term-line term-pass">  ✓ flushSq publishes the tail</span>
+<span class="term-line term-pass">  ✓ first light: a NOP comes back with its user_data</span>
+<span class="term-line term-pass">  ✓ peekCqe is null on an empty CQ</span>
+<span class="term-line term-pass">  ✓ waitCqe submits pending SQEs itself</span>
+<span class="term-line term-pass">  ✓ submitAndWait(n) returns with n completions ready</span>
+<span class="term-line term-pass">  ✓ 1000 NOPs through a 4-entry ring (free-running counters)</span>
+<span class="term-line term-pass">  ✓ cqAdvance(n) moves the head by n</span>
+<span class="term-line term-pass">  ✓ flushSq and cqeSeen report to ring.observer</span>
+
+<span class="term-line term-dim">  12 passed, 0 skipped, 0 failed</span>
+
+<span class="term-line">Summary</span>
+<span class="term-line term-pass">  ✓ stage 00 — Zig 0.16 catch-up</span>
+<span class="term-line term-pass">  ✓ stage 01 — Hello, ring fd</span>
+<span class="term-line term-pass">  ✓ stage 02 — Mapping the rings</span>
+<span class="term-line term-pass">  ✓ stage 03 — First light: NOP</span>
+
+<span class="term-line">All stages up to 03 pass. Next: ./quest test 04</span></code></pre>
+              </div>
+            </div>
+            <div class="checkpoint-card__actions">
+              <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark stage complete</button>
+              <small>Marks this stage done on this device.</small>
+            </div>
+          </div>
+
+          <p>Your first request made it into the kernel and back.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p><code>xray nop</code> is listed for "stage 03/04", but its reap loop uses <code>Ring.copyCqes</code>, which you write in stage 04. Run it now and it panics with <code>TODO(stage 04): Ring.copyCqes: ...</code>. Run it at the end of the next stage, where it's the centrepiece.</p>
+          </aside>
+
+          <p><strong>Before you move on, do an ordering audit.</strong> Search <code>ring.zig</code> for every <code>sq.head</code>, <code>sq.tail</code>, <code>cq.head</code>, <code>cq.tail</code> and <code>sq.flags</code>. Each access should be one of: an <code>@atomicStore(.release)</code> of a counter you own, an <code>@atomicLoad(.acquire)</code> of a counter the kernel owns, or a plain read of <code>cq.head</code> (yours). Anything else is a bug the tests won't report.</p>
+        </section>
+
+        <section class="section section--stretch" id="stretch-goal">
+          <h2>Stretch goal</h2>
+          <ol>
+            <li><strong>Read the barrier yourself.</strong> Put your <code>flushSq</code> and <code>peekCqe</code> in a scratch file with <code>export</code> wrappers, then build both architectures: <code>zig build-obj scratch.zig -target aarch64-linux-musl -O ReleaseFast -femit-asm=a.s -fno-emit-bin</code> and the same with <code>x86_64-linux-musl</code>. Find the <code>stlr</code>/<code>ldar</code> on arm64 and their absence on x86. Then change <code>.release</code> to <code>.monotonic</code> and watch the <code>stlr</code> turn into <code>str</code>.</li>
+            <li><strong>Break the indirection array on purpose.</strong> Write <code>sq.array[0] = 9999</code> (out of range), submit one NOP, and check <code>ring.sq.dropped.*</code> and <code>submit()</code>'s return value. Compare with <code>io_get_sqe</code> in <code>io_uring/io_uring.c</code>. Restore the identity mapping afterwards.</li>
+            <li><strong>Out-of-order <code>user_data</code>.</strong> Prepare 3 NOPs, set <code>IOSQE_IO_DRAIN</code> (<code>linux.IOSQE_IO_DRAIN</code>) on the middle one's <code>sqe.flags</code>, and check whether the CQE order changes. Then read the <code>IOSQE_IO_DRAIN</code> section of io_uring_enter(2) and explain the result.</li>
+            <li><strong>Pin the counters near the wrap.</strong> You can't set the kernel's counters, but you can unit-test the <em>logic</em>: write a test that drives <code>ringUsed</code>, a fake <code>getSqe</code> full check and a fake <code>peekCqe</code> comparison through <code>head = 0xFFFF_FFFC</code>, <code>tail = 0x0000_0003</code>.</li>
+          </ol>
+        </section>
+
+        <section class="section section--reading" id="further-reading">
+          <h2>Further reading</h2>
+          <ul class="reading-list">
+            <li><strong>Kernel source</strong> (v6.5, the Docker Desktop kernel; read at <a href="https://github.com/torvalds/linux/tree/v6.5/io_uring" target="_blank" rel="noopener">https://github.com/torvalds/linux/tree/v6.5/io_uring</a>):
+              <ul>
+                <li><code>io_uring/io_uring.c</code>: the ordering comment at the top of the file; <code>io_submit_sqes</code>, <code>io_get_sqe</code>, <code>io_commit_sqring</code>, <code>io_init_req</code> (user_data copy), <code>__io_submit_flush_completions</code>, <code>io_cqring_wait</code>, and <code>SYSCALL_DEFINE6(io_uring_enter, ...)</code>.</li>
+                <li><code>io_uring/io_uring.h</code>: <code>io_sqring_entries</code> (<code>smp_load_acquire(&amp;rings-&gt;sq.tail) - ctx-&gt;cached_sq_head</code>) and <code>io_commit_cqring</code> (<code>smp_store_release</code> of the CQ tail).</li>
+                <li><code>io_uring/nop.c</code>: the entire NOP implementation (about 10 lines).</li>
+                <li><code>include/uapi/linux/io_uring.h</code>: <code>struct io_uring_sqe</code>, <code>struct io_uring_cqe</code>, <code>IORING_ENTER_*</code>, <code>IORING_SQ_*</code>.</li>
+              </ul>
+            </li>
+            <li><strong>Man pages</strong>: io_uring(7) (the "Submission queue polling" and memory-ordering discussion, and the canonical C example with <code>io_uring_smp_store_release</code>), io_uring_enter(2) (<code>to_submit</code>, <code>min_complete</code>, <code>IORING_ENTER_GETEVENTS</code>), io_uring_setup(2) (<code>sq_off</code>/<code>cq_off</code>, the <code>array</code> indirection).</li>
+            <li><strong>liburing</strong>: <code>src/queue.c</code> (<code>__io_uring_flush_sq</code>, <code>io_uring_peek_batch_cqe</code>) and <code>src/include/liburing/barrier.h</code> (how C spells release/acquire).</li>
+            <li><strong>Memory models</strong>: Jeff Preshing, <em>Acquire and Release Semantics</em> and <em>Weak vs. Strong Memory Models</em> (<a href="https://preshing.com" target="_blank" rel="noopener">preshing.com</a>). Linux <code>Documentation/memory-barriers.txt</code> (the "ACQUIRE operations" / "RELEASE operations" sections). Arm <em>Learn the architecture: Memory Systems, Ordering, and Barriers</em> (<a href="https://developer.arm.com" target="_blank" rel="noopener">developer.arm.com</a>), for <code>LDAR</code>/<code>STLR</code>.</li>
+            <li><strong>Zig</strong>: the language reference sections on <code>@atomicLoad</code>, <code>@atomicStore</code> and <code>std.builtin.AtomicOrder</code> (<code>unordered</code>, <code>monotonic</code>, <code>acquire</code>, <code>release</code>, <code>acq_rel</code>, <code>seq_cst</code>), and wrapping operators. Compare your ring with <code>std/os/linux/IoUring.zig</code> (<code>get_sqe</code>, <code>flush_sq</code>, <code>cq_ready</code>, <code>cq_advance</code>) in <code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/</code>. It's the ring we're deliberately <em>not</em> using, so read it after you pass.</li>
+            <li><strong>In this repo</strong>: <code>projects/01-xray/STAGES.md</code> (Stage 03 contract), the module comment at the top of <code>src/ring.zig</code>, and <code>tests/stage03.zig</code>.</li>
+          </ul>
+        </section>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Stage navigation">
+        <a class="stage-nav__link stage-nav__link--prev" href="02-mapping-the-rings.html">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">Stage 02 · Mapping the rings</span>
+        </a>
+        <a class="stage-nav__link stage-nav__link--next" href="04-batching-and-pressure.html">
+          <span class="stage-nav__dir">Next →</span>
+          <span class="stage-nav__title">Stage 04 · Batching &amp; pressure</span>
+        </a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="../index.html">Course home</a></p>
+  </footer>
+</body>
+</html>

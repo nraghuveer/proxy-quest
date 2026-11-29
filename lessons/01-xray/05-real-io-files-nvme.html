@@ -1,0 +1,756 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Stage 05 · Real I/O: files &amp; NVMe — Proxy Quest</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/lesson.js" defer></script>
+</head>
+<body data-stage="01-xray/05">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="../index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="../index.html#project-01-xray">Project 1 · X-Ray</a></li>
+          <li aria-current="page">Stage 05</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Course stages">
+      <nav aria-label="Project 1 stages">
+        <p class="sidebar__title">Project 1 · X-Ray</p>
+        <ol class="stage-list">
+          <li class="stage-item" data-stage="01-xray/00"><a href="00-zig-catchup.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">00</span><span class="stage-name">Zig 0.16 catch-up</span></a></li>
+          <li class="stage-item" data-stage="01-xray/01"><a href="01-hello-ring-fd.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">01</span><span class="stage-name">Hello, ring fd</span></a></li>
+          <li class="stage-item" data-stage="01-xray/02"><a href="02-mapping-the-rings.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">02</span><span class="stage-name">Mapping the rings</span></a></li>
+          <li class="stage-item" data-stage="01-xray/03"><a href="03-first-light-nop.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">03</span><span class="stage-name">First light: NOP</span></a></li>
+          <li class="stage-item" data-stage="01-xray/04"><a href="04-batching-and-pressure.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">04</span><span class="stage-name">Batching &amp; pressure</span></a></li>
+          <li class="stage-item is-current" data-stage="01-xray/05"><a href="05-real-io-files-nvme.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">05</span><span class="stage-name">Real I/O: files &amp; NVMe</span></a></li>
+          <li class="stage-item" data-stage="01-xray/06"><a href="06-echo-on-the-ring.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">06</span><span class="stage-name">Echo on the ring</span></a></li>
+          <li class="stage-item" data-stage="01-xray/07"><a href="07-first-reverse-proxy.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">07</span><span class="stage-name">The first reverse proxy</span></a></li>
+          <li class="stage-item" data-stage="01-xray/08"><a href="08-xray-vision.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">08</span><span class="stage-name">X-Ray vision</span></a></li>
+        </ol>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">Stage 05</p>
+          <h1>Real I/O: files &amp; NVMe</h1>
+          <p class="lead">Your ring has only ever run NOPs. Now it reads and writes real files, at explicit offsets, through the page cache and around it with O_DIRECT. Then you'll measure what queue depth does to latency and throughput.</p>
+          <p class="lesson-meta"><span>Project 1 · X-Ray</span><span class="meta-time">~75 min</span></p>
+          <ul class="chips">
+            <li class="chip">IORING_OP_READ / WRITE</li>
+            <li class="chip">short I/O</li>
+            <li class="chip">O_DIRECT alignment</li>
+            <li class="chip">page cache vs direct</li>
+            <li class="chip">queue depth &amp; Little's law</li>
+            <li class="chip">NVMe queue pairs</li>
+          </ul>
+        </header>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+        <section class="section section--concept" id="concept">
+          <h2>Concept</h2>
+          <p>So far every SQE you published was a NOP. The kernel took it, did nothing, and posted a CQE. That proved the plumbing works: shared memory, the release/acquire dance, free-running counters, batching. Now the plumbing carries water.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Zig primer</p>
+            <p><a href="../primers/p6-allocators.html">Deep dive: Allocators in depth, including aligned allocation for O_DIRECT</a></p>
+          </aside>
+
+          <p>A READ SQE is <code>pread(2)</code> in a 64-byte envelope:</p>
+
+          <pre class="diagram"> io_uring_sqe (64 bytes)              pread(fd, buf, len, off)
+ ┌───────────┬────────────────────┐
+ │ opcode    │ IORING_OP.READ     │
+ │ fd        │ file descriptor    │ ◄── fd
+ │ addr      │ @intFromPtr(buf)   │ ◄── buf
+ │ len       │ buf.len            │ ◄── len
+ │ off       │ file offset        │ ◄── off   (explicit: there is no file position)
+ │ rw_flags  │ 0  (RWF_* flags)   │
+ │ user_data │ your cookie        │
+ │ ...rest   │ zero               │
+ └───────────┴────────────────────┘
+        CQE: res = bytes transferred (may be &lt; len!), 0 = EOF, -errno = error</pre>
+
+          <p>Three things in that box will bite you:</p>
+          <ol>
+            <li><strong><code>off</code> is explicit.</strong> There's no "current file position" the ring advances for you. If you want sequential reads, <em>you</em> compute the next offset. (Passing <code>off = -1</code> asks the kernel to use and update the file position, the way <code>read(2)</code> does, but with 50 reads in flight that's meaningless, so we never do it.)</li>
+            <li><strong><code>res</code> can be short.</strong> A READ of 1 MiB may return 300 KiB. A READ at EOF returns 0. A WRITE can be short too. Every byte-moving op behaves this way, and so does every byte-moving syscall. You resume from where it stopped.</li>
+            <li><strong>Errors come back as data.</strong> A READ on a bad fd doesn't fail the <code>io_uring_enter</code> call: it succeeds, and the CQE says <code>res = -9</code> (EBADF). You still own that CQE and must consume it.</li>
+          </ol>
+
+          <h3>Where does a READ actually go?</h3>
+          <p>This is the part worth slowing down for. When you call <code>io_uring_enter</code>, the kernel walks your SQ and <em>issues</em> each SQE right there, in your thread's context (<code>io_submit_sqes</code> → <code>io_issue_sqe</code> in <code>io_uring/io_uring.c</code>). The first attempt is always <strong>non-blocking</strong>: io_uring sets <code>IOCB_NOWAIT</code> on the kiocb and calls the file's <code>-&gt;read_iter</code>. What happens next depends on the file:</p>
+
+          <pre class="diagram"> your thread: io_uring_enter(to_submit=N, min_complete=1, GETEVENTS)
+   │
+   ▼
+ io_issue_sqe(req, IO_URING_F_NONBLOCK)          io_uring/io_uring.c
+   │
+   ▼
+ io_read() ── file-&gt;f_op-&gt;read_iter(kiocb{IOCB_NOWAIT})   io_uring/rw.c
+   │
+   ├─ buffered (no O_DIRECT) ──► VFS ──► filemap_read()             mm/filemap.c
+   │      │
+   │      ├─ page cache HIT ──► copy_to_user ──► res = n
+   │      │                       CQE posted *inline*, before enter returns
+   │      │
+   │      └─ MISS ──► kick off readahead, arm a page-wait callback
+   │                  (io_rw_should_retry): when the page is read, task_work
+   │                  re-runs the read in YOUR thread. No extra thread.
+   │                  (needs FMODE_BUF_RASYNC: ext4, xfs, btrfs, block devs)
+   │
+   ├─ O_DIRECT ──► iomap_dio_rw() ──► bio ──► submit_bio()      fs/iomap/direct-io.c
+   │                  returns -EIOCBQUEUED: "it's in flight, I'll call you"
+   │                                │
+   │                                ▼
+   │                    blk-mq: per-CPU sw queue ──► hw queue (hctx)   block/blk-mq.c
+   │                                │
+   │                                ▼
+   │                    nvme_queue_rq(): 64-byte command into the        drivers/nvme/host/pci.c
+   │                    NVMe SQ, write the SQ tail doorbell
+   │                                │
+   │                                ▼
+   │                    ┌──────── NVMe SSD ────────┐
+   │                    │ fetch cmd, DMA the data  │
+   │                    │ straight into YOUR buffer│
+   │                    │ post 16-byte CQE, IRQ    │
+   │                    └──────────┬───────────────┘
+   │                               ▼
+   │                    nvme_irq ─► blk_mq_complete_request ─► bio end_io
+   │                    ─► kiocb-&gt;ki_complete = io_complete_rw ─► task_work
+   │                    ─► CQE lands in YOUR CQ ring
+   │
+   └─ anything that answers -EAGAIN to the NOWAIT attempt
+      (fs can't do non-blocking, needs a lock, dirty pages to flush first...)
+          │
+          ▼
+      io_queue_async() ─► regular files aren't pollable ─► io_queue_iowq()
+          ─► an io-wq worker thread ("iou-wrk-&lt;pid&gt;") redoes the read BLOCKING</pre>
+
+          <p>Three execution modes, one SQE format: <strong>inline</strong> (page-cache hit), <strong>async via the device's interrupt</strong> (O_DIRECT and async buffered reads), and <strong>punted to a worker thread</strong> (io-wq), which is the fallback when the non-blocking attempt can't make progress. The CQE looks identical in all three. The latency does not.</p>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><strong>We caught the kernel punting.</strong> While writing this lesson we read a 512 MiB file at queue depth 32 inside the course's Docker container and listed the process's threads (<code>cat /proc/$PID/task/*/comm</code>):</p>
+            <ul>
+              <li><code>/tmp</code> (overlayfs, the container's root): <strong>32 × <code>iou-wrk-…</code> + 1 × <code>xray</code></strong>, buffered <em>and</em> O_DIRECT. On this 6.5 LinuxKit kernel, overlayfs doesn't let the non-blocking attempt through, so every READ goes to io-wq. One worker per in-flight read.</li>
+              <li>A plain ext4 Docker volume (<code>-v somevol:/data</code>; <code>./quest shell</code> mounts one at <code>/data</code> for you), right after <code>dd</code>: O_DIRECT still showed 32 workers. The file's pages were still <em>dirty</em> in the page cache. A direct read has to flush them first (<code>kiocb_write_and_wait()</code> in <code>mm/filemap.c</code>), and under <code>IOCB_NOWAIT</code> that means "return -EAGAIN", so the read is punted.</li>
+              <li>Same ext4 volume after <code>sync</code>: <strong>just <code>xray</code></strong>, for both modes. Buffered reads completed inline (1.5 µs p50 at qd 1, versus 25 µs on overlayfs) and direct reads went to the disk and came back through the interrupt path.</li>
+            </ul>
+            <p>Same code, same SQEs. The <em>file</em> decides the execution path. When an io_uring program is mysteriously slow, look for <code>iou-wrk</code> threads first.</p>
+          </aside>
+
+          <h3>Page cache vs O_DIRECT</h3>
+          <p>Buffered I/O goes through the <strong>page cache</strong>: the kernel keeps file data in 4 KiB pages, reads land there first and get copied into your buffer, and writes are copied in and flushed later. It's a fantastic default: repeated reads are memory-speed, small writes coalesce, and there are no alignment rules.</p>
+
+          <p><code>O_DIRECT</code> says "skip the cache, DMA between the device and <em>my</em> buffer." You give up the cache's help and get predictability: no double copy, no memory pressure from a huge cache, and every read really goes to the device (which is exactly what you want when you're building your own cache, as in Project 4). The price is <strong>alignment</strong>. The device moves whole logical blocks via DMA, so:</p>
+
+          <pre class="diagram"> O_DIRECT rules (logical block size of the device: 512 B here, often 4 KiB on NVMe;
+                 4096 is safe everywhere, so the course uses direct_alignment = 4096)
+
+   user buffer address  % 4096 == 0
+   length               % 4096 == 0
+   file offset          % 4096 == 0
+
+ heap: ...─┬────────────────────────────┬────────────────────────────┬─...
+           │ page 0x7f00_0000_3000      │ page 0x7f00_0000_4000      │
+           └────────────────────────────┴────────────────────────────┘
+           ▲ allocAligned(gpa, 8192).ptr                  OK  -&gt; res = 4096
+            ▲ buf[1..4097]  (ptr % 4096 == 1)             BAD -&gt; res = -EINVAL</pre>
+
+          <p>A buffer from <code>gpa.alloc(u8, n)</code> is only aligned to <code>@alignOf(u8)</code> = 1. It might happen to be page-aligned (big allocations often are), which is the worst kind of bug: works on your machine, EINVALs in production. So you'll allocate with the alignment <em>in the type</em>: <code>[]align(4096) u8</code>.</p>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><code>--bs 1000 --direct</code> doesn't crash or return garbage. The reads just fail:</p>
+            <div class="terminal" role="region" aria-label="Example terminal output">
+              <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+              <pre><code><span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd">xray readbench /tmp/f --qd 8 --bs 1000 --direct</span></span>
+<span class="term-line term-fail">xray: O_DIRECT read of /tmp/f failed with EINVAL: every read's offset and length (--bs 1000) must be a multiple of the device's logical block size (512 B or 4 KiB; --bs 4096 is always safe)</span></code></pre>
+            </div>
+            <p>(<code>readBlocks</code> returned <code>error.InvalidArgument</code>; the pre-supplied CLI turns that into the message above.) A 1000-byte length at offsets 1000, 2000, ... isn't a multiple of the 512-byte logical block, so the kernel refuses the READ with <code>-EINVAL</code>, and <code>readBlocks</code> hands you the error. <code>--bs 512</code> works on this VM's virtual disk (it reports a 512-byte block in <code>/sys/block/vda/queue/logical_block_size</code>), but many NVMe drives are formatted with 4 KiB blocks. Since Linux 6.1, <code>statx(2)</code> with <code>STATX_DIOALIGN</code> reports the real requirements (<code>stx_dio_mem_align</code>, <code>stx_dio_offset_align</code>).</p>
+          </aside>
+
+          <h3>Queue depth: the whole point</h3>
+          <p>Here is the readbench tool you'll unlock at the end of this stage, reading an 8 MiB file in 4 KiB blocks. These are real numbers from Docker Desktop on an Apple-silicon Mac, on the plain ext4 volume (after <code>sync</code>, so nothing was punted):</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line">2048 blocks of 4096B, qd 1 (max in flight 1), 2048 enters, 83.83ms total, p50 39.8us p99 62.9us (O_DIRECT)</span>
+<span class="term-line">2048 blocks of 4096B, qd 8 (max in flight 8), 256 enters, 12.82ms total, p50 46.9us p99 79.0us (O_DIRECT)</span>
+<span class="term-line">2048 blocks of 4096B, qd 32 (max in flight 32), 64 enters, 5.45ms total, p50 74.1us p99 164.3us (O_DIRECT)</span></code></pre>
+          </div>
+
+          <p>Read it slowly:</p>
+          <ul>
+            <li><strong>Total time fell 15×</strong> (83.8 ms → 5.5 ms): 24k IOPS → 376k IOPS.</li>
+            <li><strong>Each read got slower.</strong> p50 went from 40 µs to 74 µs. With 32 reads in flight, your read waits behind the others in the queue.</li>
+            <li><strong>Syscalls fell 32×.</strong> 2048 enters → 64. That's stage 04's batching, now doing real work.</li>
+          </ul>
+
+          <p>This is <strong>Little's law</strong>: <em>throughput = in-flight / latency</em>. At qd 1 you get 1 / 40 µs = 25k IOPS, no matter how fast the device is internally. A modern NVMe SSD has dozens of flash dies working in parallel. It <em>needs</em> many commands in flight to keep them all busy. You only get its throughput by accepting a bit more latency per op.</p>
+
+          <pre class="diagram"> qd 1:   ──[R0]──────[R1]──────[R2]──────[R3]──────►  time      device mostly idle
+ qd 4:   ──[R0]──[R4]──[R8]──
+           [R1]──[R5]──[R9]──                                   device busy, each op
+           [R2]──[R6]──[R10]─                                   waits a bit longer
+           [R3]──[R7]──[R11]─────────────────────────►  time</pre>
+
+          <h3>NVMe: the same idea, in hardware</h3>
+          <p>Here's the part that makes io_uring click. An NVMe controller talks to the host through <strong>submission/completion queue pairs in host memory</strong>:</p>
+
+          <pre class="diagram">          io_uring (kernel ⇄ you)                 NVMe (host ⇄ device)
+   ┌───────────────────────────────────┐   ┌──────────────────────────────────────┐
+   │ SQ: ring of 64-byte SQEs          │   │ SQ: ring of 64-byte commands         │
+   │     you write, bump sq.tail       │   │     driver writes, rings SQ doorbell │
+   │ CQ: ring of 16-byte CQEs          │   │ CQ: ring of 16-byte completions      │
+   │     kernel writes, bumps cq.tail  │   │     device writes, flips phase bit,  │
+   │     you consume, bump cq.head     │   │     raises an MSI-X interrupt        │
+   │ user_data: your cookie            │   │ command id: driver's cookie (tag)    │
+   │ io_uring_enter = "doorbell"       │   │ MMIO doorbell register               │
+   └───────────────────────────────────┘   └──────────────────────────────────────┘</pre>
+
+          <p>The sizes are no coincidence: 64-byte submissions, 16-byte completions, a cookie that comes back untouched, completions that may arrive <strong>out of order</strong>. io_uring borrowed the shape of the hardware interface and turned it into a syscall interface.</p>
+
+          <p>And the hardware goes further. NVMe allows up to 65,535 I/O queue pairs, and Linux's NVMe driver typically creates <strong>one pair per CPU</strong>, each with its own interrupt vector pinned to that CPU. blk-mq maps each CPU's software queue to its hardware queue (<code>block/blk-mq-cpumap.c</code>), so a read submitted on CPU 3 goes into queue 3, and its completion interrupt fires on CPU 3. No locks are shared across cores, and no cache lines bounce between them. Check yours:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">ls /sys/block/nvme0n1/mq/          # real Linux + NVMe: one dir per hw queue</span></span>
+<span class="term-line">0  1  2  3  4  5  6  7  ...</span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">ls /sys/block/vda/mq/              # Docker Desktop's virtual disk</span></span>
+<span class="term-line">0</span></code></pre>
+          </div>
+
+          <p>Our VM's <code>vda</code> has a single hardware queue shared by 8 CPUs. So, once more: <strong>these numbers come from a VM on a Mac, not from NVMe.</strong> Rerun readbench on a real Linux box with an NVMe drive. Expect qd-1 O_DIRECT latencies of 10–80 µs (depending on the drive) and a much steeper throughput curve as qd climbs.</p>
+
+          <div class="memory-strip" role="img" aria-label="NVMe submission queue for CPU 3, eight slots; slots 2 to 5 in flight, head at slot 2, tail at slot 6">
+            <p class="memory-strip__label">NVMe I/O SQ for CPU 3 · 8 slots · driver is producer, controller is consumer</p>
+            <ol class="memory-strip__cells">
+              <li class="cell"><span class="cell__index">0</span><span class="cell__value">·</span></li>
+              <li class="cell"><span class="cell__index">1</span><span class="cell__value">·</span></li>
+              <li class="cell is-used"><span class="cell__index">2</span><span class="cell__value">cmd</span><span class="cell__mark cell__mark--head">head</span></li>
+              <li class="cell is-used"><span class="cell__index">3</span><span class="cell__value">cmd</span></li>
+              <li class="cell is-used"><span class="cell__index">4</span><span class="cell__value">cmd</span></li>
+              <li class="cell is-used"><span class="cell__index">5</span><span class="cell__value">cmd</span></li>
+              <li class="cell"><span class="cell__index">6</span><span class="cell__value">·</span><span class="cell__mark">tail</span></li>
+              <li class="cell"><span class="cell__index">7</span><span class="cell__value">·</span></li>
+            </ol>
+            <div class="memory-strip__legend"><span><i class="swatch swatch--used"></i> in flight</span><span><i class="swatch"></i> free</span></div>
+          </div>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p>In the qd-32 run above, every <code>submitAndWait(1)</code> came back with <em>all 32</em> reads done (64 enters for 2048 blocks). The virtual disk completed the batch together. On real NVMe, completions trickle in, and you'll see more enters than <code>blocks / qd</code>: you wake on the first CQE, reap what's there, refill, and go again. Your loop has to handle both.</p>
+          </aside>
+        </section>
+
+        <section class="section section--goal" id="goal">
+          <h2>Goal</h2>
+          <p class="lead">Teach your ring real file I/O. By the end you'll have:</p>
+          <ul>
+            <li><code>prepRead</code> / <code>prepWrite</code> SQE helpers with explicit offsets,</li>
+            <li><code>writeAllAt</code> / <code>readAt</code>, which survive short transfers and EOF,</li>
+            <li><code>openDirect</code> and <code>allocAligned</code> for O_DIRECT,</li>
+            <li><code>readBlocks</code>, a queue-depth-controlled block reader that records per-op latency, which powers <code>xray readbench</code>.</li>
+          </ul>
+        </section>
+
+        <section class="section section--task" id="your-task">
+          <h2>Your task</h2>
+          <p>Implement, in this order:</p>
+          <ol class="task-list">
+            <li>
+              <p><strong><code>ops.prepRead</code></strong> in <code>src/ops.zig</code></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/ops.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/ops.zig
+pub fn prepRead(sqe: *Sqe, fd: linux.fd_t, buf: []u8, offset: u64, user_data: u64) void</code></pre>
+              </figure>
+              <p>Zero the whole SQE, then <code>opcode = .READ</code>, <code>fd</code>, <code>addr = @intFromPtr(buf.ptr)</code>, <code>len = buf.len</code>, <code>off = offset</code>, <code>user_data</code>. <em>Tests:</em> every field is checked on an SQE pre-filled with <code>0xAA</code> (<code>flags</code>, <code>rw_flags</code>, <code>splice_fd_in</code> must be 0).</p>
+            </li>
+            <li>
+              <p><strong><code>ops.prepWrite</code></strong> in <code>src/ops.zig</code></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/ops.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/ops.zig
+pub fn prepWrite(sqe: *Sqe, fd: linux.fd_t, buf: []const u8, offset: u64, user_data: u64) void</code></pre>
+              </figure>
+              <p>Same as READ with <code>opcode = .WRITE</code>. <em>Tests:</em> <code>buf[10..20]</code> must give <code>addr == &amp;buf[10]</code> and <code>len == 10</code>.</p>
+            </li>
+            <li>
+              <p><strong><code>fileio.allocAligned</code></strong> in <code>src/fileio.zig</code></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/fileio.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/fileio.zig
+pub fn allocAligned(gpa: Allocator, len: usize) Allocator.Error![]align(direct_alignment) u8</code></pre>
+              </figure>
+              <p>Returns <code>len</code> bytes aligned to 4096. Freed with plain <code>gpa.free(buf)</code>. <em>Tests:</em> 4096, 8192 and 65536 bytes, all <code>ptr % 4096 == 0</code>, exact <code>len</code>, no leaks.</p>
+            </li>
+            <li>
+              <p><strong><code>fileio.openDirect</code></strong> in <code>src/fileio.zig</code></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/fileio.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/fileio.zig
+pub fn openDirect(path: [*:0]const u8) Error!sys.fd_t</code></pre>
+              </figure>
+              <p><code>open(path, O_RDONLY | O_DIRECT | O_CLOEXEC)</code>. Map EINVAL (filesystem refuses O_DIRECT) to <code>error.DirectIoUnsupported</code>. Other errors pass through. <em>Tests:</em> the two O_DIRECT tests skip (rather than fail) on <code>DirectIoUnsupported</code>. In Docker Desktop they run, and pass.</p>
+            </li>
+            <li>
+              <p><strong><code>fileio.writeAllAt</code></strong> in <code>src/fileio.zig</code></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/fileio.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/fileio.zig
+pub fn writeAllAt(ring: *Ring, fd: sys.fd_t, data: []const u8, offset: u64) Error!void</code></pre>
+              </figure>
+              <p>One WRITE at a time until all of <code>data</code> is written. On a short write, advance <strong>both</strong> the slice and the file offset. <code>res == 0</code> → <code>error.WriteZero</code>. <code>res &lt; 0</code> → the decoded error. Consume every CQE. <em>Tests:</em> a 1 MiB round trip checked with plain <code>pread</code>; <code>"hello"</code>@0 + <code>"world"</code>@4096 gives a 4101-byte file with a zero hole.</p>
+            </li>
+            <li>
+              <p><strong><code>fileio.readAt</code></strong> in <code>src/fileio.zig</code></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/fileio.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/fileio.zig
+pub fn readAt(ring: *Ring, fd: sys.fd_t, buf: []u8, offset: u64) Error!usize</code></pre>
+              </figure>
+              <p>READ until <code>buf</code> is full or EOF (<code>res == 0</code>), resuming short reads. Returns the byte count. <em>Tests:</em> a 10000-byte file read into 16 KiB gives 10000; from offset 9000 gives 1000; past EOF gives 0; fd 9999 gives <code>error.BadFileDescriptor</code> <strong>and</strong> <code>ring.peekCqe() == null</code> afterwards.</p>
+            </li>
+            <li>
+              <p><strong><code>fileio.readBlocks</code></strong> in <code>src/fileio.zig</code></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/fileio.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/fileio.zig
+pub fn readBlocks(ring: *Ring, fd: sys.fd_t, buf: []u8, block_size: u32, queue_depth: u32, latencies_ns: []u64) Error!BlockReadResult</code></pre>
+              </figure>
+              <p>Read <code>buf.len / block_size</code> blocks. Block <code>i</code> is at file offset <code>i * block_size</code> and lands in <code>buf[i * block_size..][0..block_size]</code>, with <code>user_data = i</code>. Keep up to <code>queue_depth</code> READs in flight, with <code>queue_depth</code> clamped to <code>[1, ring.sq.entries]</code>. Each loop iteration: queue up to qd, <strong>one</strong> <code>submitAndWait(1)</code>, reap everything ready. <code>latencies_ns[i]</code> = submit-to-reap time in ns. Return <code>.{ .bytes, .max_inflight, .enter_calls }</code> (<code>enter_calls</code> is the <code>ring.enter_calls</code> delta). Edge cases the tests check:</p>
+              <ul>
+                <li>64 × 4 KiB at qd 1 and qd 8: the data is correct, <code>max_inflight == qd</code>, every latency is in (0, 5 s), qd 1 needs ≥ 64 enters and qd 8 needs &lt; 64;</li>
+                <li>qd 64 on a 4-entry ring: <code>max_inflight == 4</code>;</li>
+                <li>a file of 3 blocks + 100 bytes read as 4 blocks: <code>error.ShortRead</code>;</li>
+                <li>on any error, stop queueing but <strong>drain every in-flight READ</strong> before returning the first error.</li>
+              </ul>
+            </li>
+          </ol>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Consume the CQE before you <code>try</code>.</strong> The tempting line <code>const n = try ring_mod.cqeResult(cqe);</code> returns early on <code>-EBADF</code>. That leaves the CQE in the ring, and the next caller reaps <em>your</em> stale error. The bad-fd test checks <code>ring.peekCqe() == null</code> for this reason. Decode into a local error union, call <code>ring.cqeSeen(cqe)</code>, <em>then</em> <code>try</code>.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Don't return from <code>readBlocks</code> while reads are in flight.</strong> The kernel (or the SSD's DMA engine!) still holds the address of <code>buf</code>. If you return early, the caller frees <code>buf</code>, and a few microseconds later the device writes 4 KiB into memory that now belongs to someone else. Rust and Zig can't save you here: the borrow lives in the kernel. Stop queueing, drain, <em>then</em> return.</p>
+          </aside>
+        </section>
+
+        <section class="section section--hints" id="hints">
+          <h2>Hints</h2>
+
+          <h3>prepRead / prepWrite</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: prepRead / prepWrite</summary>
+              <div class="hint__body">
+                <p>You already wrote <code>prepNop</code>. If you factored out a little "zero everything, set opcode/fd/user_data" helper back then, these are three extra lines each. If you didn't, now's the time: you'll write seven more prep functions in stages 06–08.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: prepRead / prepWrite</summary>
+              <div class="hint__body">
+                <p><code>sqe.* = std.mem.zeroes(Sqe)</code> wipes all 64 bytes. Then set <code>opcode</code>, <code>fd</code>, <code>user_data</code>, and the three data fields: <code>addr</code> is a <code>u64</code>, so convert the pointer with <code>@intFromPtr(buf.ptr)</code>. <code>len</code> is a <code>u32</code>, so <code>@intCast(buf.len)</code>. <code>off</code> is the offset as-is.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: prepRead / prepWrite</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/ops.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/ops.zig
+fn reset(sqe: *Sqe, op: linux.IORING_OP, fd: linux.fd_t, user_data: u64) void {
+    sqe.* = std.mem.zeroes(Sqe);
+    sqe.opcode = op;
+    sqe.fd = fd;
+    sqe.user_data = user_data;
+}
+
+pub fn prepRead(sqe: *Sqe, fd: linux.fd_t, buf: []u8, offset: u64, user_data: u64) void {
+    reset(sqe, .READ, fd, user_data);
+    sqe.addr = @intFromPtr(buf.ptr);
+    // len and off: one line each
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>allocAligned</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: allocAligned</summary>
+              <div class="hint__body">
+                <p>Zig 0.16's <code>Allocator</code> has <code>alignedAlloc(T, alignment, n)</code>. The alignment parameter is a <code>std.mem.Alignment</code> (an enum of log2 values), not a plain integer. Look for a decl that builds one from a byte count.</p>
+              </div>
+            </details>
+          </div>
+
+          <h3>openDirect</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: openDirect</summary>
+              <div class="hint__body">
+                <p><code>linux.open</code> takes its flags as a packed struct <code>linux.O</code>, not an integer. That matters here: <code>O_DIRECT</code> is <code>0o40000</code> on x86_64 but <code>0o200000</code> on aarch64 (where <code>0o40000</code> is <code>O_DIRECTORY</code>!). Use the named field and let the std pick the right bit for your target.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: openDirect</summary>
+              <div class="hint__body">
+                <p><code>linux.open(path, .{ .ACCMODE = .RDONLY, .DIRECT = true, .CLOEXEC = true }, 0)</code> returns a raw <code>usize</code>. Run it through <code>sys.unwrap</code>. Catch the error, turn <code>error.InvalidArgument</code> into <code>error.DirectIoUnsupported</code>, and return everything else unchanged. <code>@intCast</code> the success value to <code>sys.fd_t</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: openDirect</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/fileio.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/fileio.zig
+pub fn openDirect(path: [*:0]const u8) Error!sys.fd_t {
+    const rc = linux.open(path, .{ .ACCMODE = .RDONLY, .DIRECT = true, .CLOEXEC = true }, 0);
+    const fd = sys.unwrap(rc) catch |err| switch (err) {
+        error.InvalidArgument =&gt; return error.DirectIoUnsupported,
+        else =&gt; return err,
+    };
+    return @intCast(fd);
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>writeAllAt</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: writeAllAt</summary>
+              <div class="hint__body">
+                <p>Keep one counter, <code>done</code>. Everything is derived from it: the remaining slice is <code>data[done..]</code> and the file offset is <code>offset + done</code>. The loop runs <code>while (done &lt; data.len)</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: writeAllAt</summary>
+              <div class="hint__body">
+                <p>Per iteration: <code>getSqeAuto()</code>, <code>prepWrite(sqe, fd, data[done..], offset + done, 0)</code>, then <code>waitCqe()</code>. Since you submit one op and wait for it, the next CQE is yours. Then decode:</p>
+                <ol>
+                  <li><code>const res = ring_mod.cqeResult(cqe);</code>: an error union, not tried yet,</li>
+                  <li><code>ring.cqeSeen(cqe);</code>: the slot goes back to the kernel,</li>
+                  <li><code>const n = try res;</code>, <code>if (n == 0) return error.WriteZero;</code>, <code>done += n</code>.</li>
+                </ol>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: writeAllAt</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/fileio.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/fileio.zig
+pub fn writeAllAt(ring: *Ring, fd: sys.fd_t, data: []const u8, offset: u64) Error!void {
+    var done: usize = 0;
+    while (done &lt; data.len) {
+        const sqe = try ring.getSqeAuto();
+        ops.prepWrite(sqe, fd, data[done..], offset + done, 0);
+        const cqe = try ring.waitCqe();
+        const res = ring_mod.cqeResult(cqe);
+        ring.cqeSeen(cqe);
+        // unwrap res; 0 means WriteZero; otherwise advance done
+    }
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>readAt</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: readAt</summary>
+              <div class="hint__body">
+                <p><code>readAt</code> is <code>writeAllAt</code>'s mirror image with one difference: <code>res == 0</code> is not an error. It means "end of file", so stop and return what you have.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: readAt</summary>
+              <div class="hint__body">
+                <p>Same loop and the same "decode, cqeSeen, then try" order. On <code>n == 0</code>, <code>break</code>. Return <code>done</code>. Reading at an offset past EOF gives 0 on the very first READ, so <code>readAt</code> returns 0. That's correct.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: readAt</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/fileio.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/fileio.zig
+    var done: usize = 0;
+    while (done &lt; buf.len) {
+        const sqe = try ring.getSqeAuto();
+        ops.prepRead(sqe, fd, buf[done..], offset + done, 0);
+        const cqe = try ring.waitCqe();
+        const res = ring_mod.cqeResult(cqe);
+        ring.cqeSeen(cqe);
+        const n = try res;
+        if (n == 0) break; // EOF
+        done += n;
+    }
+    return done;</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>readBlocks</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: readBlocks</summary>
+              <div class="hint__body">
+                <p>You need four counters: <code>next</code> (the next block to queue), <code>inflight</code>, <code>completed</code>, and <code>max_inflight</code>. Plus <code>first_err: ?Error = null</code>. The loop is "refill, one enter, drain", and it ends when <code>completed == nblocks</code>, or earlier if there's an error and nothing is left in flight.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: readBlocks</summary>
+              <div class="hint__body">
+                <ul>
+                  <li><code>const qd = std.math.clamp(queue_depth, 1, ring.sq.entries);</code> and remember <code>ring.enter_calls</code> at the start.</li>
+                  <li><strong>Refill:</strong> while there's no error, <code>inflight &lt; qd</code> and <code>next &lt; nblocks</code>: <code>ring.getSqe() orelse break</code>, then <code>prepRead</code> block <code>next</code> into <code>buf[off..][0..block_size]</code> with <code>user_data = next</code>, and bump <code>inflight</code>. After the refill, write one <code>sys.nowNs()</code> timestamp into <code>latencies_ns[batch_start..next]</code> (the stub's tip: the slot holds the start time until the CQE turns it into a duration). Update <code>max_inflight</code>.</li>
+                  <li><strong>One enter:</strong> <code>_ = try ring.submitAndWait(1);</code></li>
+                  <li><strong>Drain:</strong> <code>while (ring.peekCqe()) |cqe|</code>: read <code>user_data</code> and <code>res</code>, <code>cqeSeen</code>, <code>inflight -= 1</code>, <code>completed += 1</code>. An error, or <code>n &lt; block_size</code>, sets <code>first_err</code> (if unset) and <code>continue</code>s. Otherwise <code>latencies_ns[idx] = now - latencies_ns[idx]</code>.</li>
+                  <li>At the top of the loop: <code>if (first_err != null and inflight == 0) break;</code>.</li>
+                </ul>
+                <p>Why <code>getSqe</code> and not <code>getSqeAuto</code> here? <code>getSqeAuto</code> would submit behind your back and break the "one enter per iteration" accounting the qd tests check. Since qd ≤ <code>sq.entries</code>, a free slot is always there anyway.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: readBlocks</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/fileio.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/fileio.zig
+    const nblocks: u32 = @intCast(buf.len / block_size);
+    const qd = std.math.clamp(queue_depth, 1, ring.sq.entries);
+    const calls_before = ring.enter_calls;
+    var next: u32 = 0;
+    var completed: u32 = 0;
+    var inflight: u32 = 0;
+    var max_inflight: u32 = 0;
+    var first_err: ?Error = null;
+
+    while (completed &lt; nblocks) {
+        if (first_err != null and inflight == 0) break;
+
+        const batch_start = next;
+        while (first_err == null and inflight &lt; qd and next &lt; nblocks) : (next += 1) {
+            const sqe = ring.getSqe() orelse break;
+            const off = @as(usize, next) * block_size;
+            // prepRead block `next` into buf[off..][0..block_size], user_data = next
+            inflight += 1;
+        }
+        if (next != batch_start) {
+            // stamp latencies_ns[batch_start..next] with sys.nowNs(); update max_inflight
+        }
+
+        _ = try ring.submitAndWait(1);
+
+        while (ring.peekCqe()) |cqe| {
+            const idx: u32 = @intCast(cqe.user_data);
+            const res = ring_mod.cqeResult(cqe);
+            ring.cqeSeen(cqe);
+            inflight -= 1;
+            completed += 1;
+            // error -&gt; remember first_err, continue
+            // n &lt; block_size -&gt; first_err = error.ShortRead, continue
+            // else latencies_ns[idx] = sys.nowNs() - latencies_ns[idx]
+        }
+    }
+    if (first_err) |err| return err;
+    return .{ .bytes = buf.len, .max_inflight = max_inflight, .enter_calls = ring.enter_calls - calls_before };</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p>Why <code>@as(usize, next) * block_size</code>? <code>next</code> and <code>block_size</code> are both <code>u32</code>, so their product is a <code>u32</code> too, and that overflows at 4 GiB. In a Debug build that's a panic. In ReleaseFast it silently wraps, and you read the wrong part of the file. Widen first.</p>
+          </aside>
+        </section>
+
+        <section class="section section--checkpoint" id="checkpoint">
+          <h2>Checkpoint</h2>
+          <p>Run the tests:</p>
+
+          <div class="checkpoint-card">
+            <p class="checkpoint-card__label">Run the checkpoint</p>
+            <div class="checkpoint-card__command"><span class="term-prompt">$</span>./quest test 05</div>
+            <div class="checkpoint-card__passing">
+              <p>Passing looks like:</p>
+              <div class="terminal" role="region" aria-label="Example terminal output">
+                <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+                <pre><code><span class="term-line">Proxy Quest · 01-xray · stages 00..05 · docker (aarch64-linux-musl)</span>
+
+<span class="term-line">building test binaries...</span>
+
+<span class="term-line">── stage 00 — Zig 0.16 catch-up ──</span>
+<span class="term-line term-pass">  ✓ writeBanner prints the exact banner line</span>
+<span class="term-line">  ...</span>
+<span class="term-line">── stage 05 — Real I/O: files &amp; NVMe ──</span>
+<span class="term-line term-pass">  ✓ prepRead / prepWrite fill the right fields</span>
+<span class="term-line term-pass">  ✓ writeAllAt + readAt round-trip 1 MiB</span>
+<span class="term-line term-pass">  ✓ writeAllAt honours the offset</span>
+<span class="term-line term-pass">  ✓ readAt stops at EOF and reads from an offset</span>
+<span class="term-line term-pass">  ✓ a READ on a bad fd reports EBADF through the CQE</span>
+<span class="term-line term-pass">  ✓ readBlocks at queue depth 1 and 8</span>
+<span class="term-line term-pass">  ✓ readBlocks: queue depth is clamped to the ring size</span>
+<span class="term-line term-pass">  ✓ readBlocks reports a short read</span>
+<span class="term-line term-pass">  ✓ allocAligned returns 4096-aligned memory</span>
+<span class="term-line term-pass">  ✓ O_DIRECT: an aligned read bypasses the page cache</span>
+<span class="term-line term-pass">  ✓ O_DIRECT: a misaligned buffer gets EINVAL</span>
+
+<span class="term-line term-dim">  11 passed, 0 skipped, 0 failed</span>
+
+<span class="term-line">Summary</span>
+<span class="term-line term-pass">  ✓ stage 00 — Zig 0.16 catch-up</span>
+<span class="term-line term-pass">  ✓ stage 01 — Hello, ring fd</span>
+<span class="term-line term-pass">  ✓ stage 02 — Mapping the rings</span>
+<span class="term-line term-pass">  ✓ stage 03 — First light: NOP</span>
+<span class="term-line term-pass">  ✓ stage 04 — Batching &amp; pressure</span>
+<span class="term-line term-pass">  ✓ stage 05 — Real I/O: files &amp; NVMe</span>
+
+<span class="term-line">All stages up to 05 pass. Next: ./quest test 06</span></code></pre>
+              </div>
+            </div>
+            <div class="checkpoint-card__actions">
+              <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark stage complete</button>
+              <small>Marks this stage done on this device.</small>
+            </div>
+          </div>
+
+          <p>Before you start, the stubs stop at the first one:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line">── stage 05 — Real I/O: files &amp; NVMe ──</span>
+<span class="term-line term-fail">  ✗ prepRead / prepWrite fill the right fields</span>
+<span class="term-line term-dim">      TODO(stage 05): ops.prepRead: READ with addr/len/off</span>
+<span class="term-line term-dim">      This function is still a stub. Implement it (see the lesson and STAGES.md), then re-run.</span></code></pre>
+          </div>
+
+          <p>And here's what the batching check says if you submit after every SQE instead of once per refill:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line term-fail">  ✗ readBlocks at queue depth 1 and 8</span>
+<span class="term-line term-dim">      qd=8 made 76 io_uring_enter calls for 64 blocks: submit each batch with ONE enter</span></code></pre>
+          </div>
+
+          <p>On Linux, the two O_DIRECT tests show up as <code>- O_DIRECT: ... (skipped)</code> if <code>/tmp</code> is tmpfs on a kernel older than 6.6. That's fine: the skip message says why.</p>
+
+          <p>Now play. <code>./quest shell</code> drops you into the container with <code>xray</code> on <code>$PATH</code>:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest shell</span></span>
+<span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd">dd if=/dev/urandom of=/tmp/f bs=1M count=8 &amp;&amp; sync</span></span>
+<span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd">for q in 1 8 32; do xray readbench /tmp/f --qd $q; done</span></span>
+<span class="term-line">2048 blocks of 4096B, qd 1 (max in flight 1), 2048 enters, 50.30ms total, p50 25.5us p99 49.8us</span>
+<span class="term-line">2048 blocks of 4096B, qd 8 (max in flight 8), 309 enters, 15.69ms total, p50 36.0us p99 91.0us</span>
+<span class="term-line">2048 blocks of 4096B, qd 32 (max in flight 32), 135 enters, 29.77ms total, p50 96.7us p99 12.56ms</span>
+<span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd">for q in 1 8 32; do xray readbench /tmp/f --qd $q --direct; done</span></span>
+<span class="term-line">2048 blocks of 4096B, qd 1 (max in flight 1), 2048 enters, 116.45ms total, p50 52.7us p99 121.8us (O_DIRECT)</span>
+<span class="term-line">2048 blocks of 4096B, qd 8 (max in flight 8), 275 enters, 47.13ms total, p50 120.1us p99 859.2us (O_DIRECT)</span>
+<span class="term-line">2048 blocks of 4096B, qd 32 (max in flight 32), 94 enters, 12.23ms total, p50 181.0us p99 411.5us (O_DIRECT)</span></code></pre>
+          </div>
+
+          <p>Those <code>/tmp</code> numbers are noisy, and the buffered qd-32 run got <em>slower</em> than qd 8 (look at that 12.56 ms p99). Now you know why: on overlayfs every read goes through an io-wq thread, so you're measuring thread wakeups, not storage. For the cleaner run from the Concept section, put the file on <code>/data</code> instead. <code>./quest shell</code> (and <code>./quest run</code>) mount a named Docker volume there, <code>proxy-quest-data</code>, which is a plain ext4 directory on the VM's disk and keeps its files between runs:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest shell</span></span>
+<span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd">dd if=/dev/urandom of=/data/f bs=1M count=8 &amp;&amp; sync</span></span>
+<span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd">for q in 1 8 32; do xray readbench /data/f --qd $q; done</span></span>
+<span class="term-line">2048 blocks of 4096B, qd 1 (max in flight 1), 2048 enters, 3.27ms total, p50 1.5us p99 4.2us</span>
+<span class="term-line">2048 blocks of 4096B, qd 8 (max in flight 8), 256 enters, 2.30ms total, p50 7.8us p99 15.7us</span>
+<span class="term-line">2048 blocks of 4096B, qd 32 (max in flight 32), 64 enters, 1.87ms total, p50 24.7us p99 40.1us</span></code></pre>
+          </div>
+
+          <p>Page-cache hits complete <em>inline</em>: 1.5 µs per read at qd 1, and exactly <code>2048 / qd</code> enters. (At qd 32 the "latency" is just the time for one enter to copy 32 pages. Every read in the batch finishes inside the same syscall.) Compare that with O_DIRECT on the same volume (39.8 µs at qd 1, shown in the Concept section). That gap is the price of going to the device on every read. Your numbers will differ from run to run. For less Debug overhead in the page-cache case, start the shell with <code>./quest shell -O ReleaseFast</code>.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p>All of these numbers come from a Linux VM on a Mac, whose "disk" is a virtio device backed by a file on the Mac's SSD. They show the <em>shape</em>: fewer enters, higher per-op latency, much higher throughput. They don't show what NVMe can do. If you have a Linux box with an NVMe drive, run <code>./quest run -- readbench /path/on/nvme/file --qd 1 --direct</code> and then <code>--qd 32</code>. On Linux, <code>./quest</code> runs natively, no Docker.</p>
+          </aside>
+        </section>
+
+        <section class="section section--stretch" id="stretch-goal">
+          <h2>Stretch goal</h2>
+          <p>Pick one (or all, it's your evening):</p>
+          <ol>
+            <li><strong>Find the knee.</strong> Script readbench for <code>qd</code> in 1, 2, 4, ..., 64 and <code>--bs</code> in 4 KiB, 16 KiB, 64 KiB with <code>--direct</code>. Plot IOPS and p99 against qd. Where does throughput stop rising while latency keeps climbing? On real NVMe, compare against the drive's spec sheet.</li>
+            <li><strong>Spot the workers yourself.</strong> While a big <code>readbench</code> runs, run <code>cat /proc/$(pidof xray)/task/*/comm | sort | uniq -c</code>. Try <code>/tmp</code>, a synced volume, and an unsynced one. Then try capping the pool with <code>IORING_REGISTER_IOWQ_MAX_WORKERS</code> (<code>io_uring_register(2)</code>): what happens to throughput on overlayfs?</li>
+            <li><strong>Writes too.</strong> Add a <code>writeBlocks</code> twin and an O_DIRECT write path. What happens to <code>dd</code>'s dirty pages and to your direct-read timings if you skip the <code>sync</code>?</li>
+            <li><strong>Ask the kernel for the alignment.</strong> Call <code>statx</code> with <code>STATX_DIOALIGN</code> and print <code>stx_dio_mem_align</code> / <code>stx_dio_offset_align</code> for <code>/tmp</code>, <code>/data</code> and an NVMe file.</li>
+          </ol>
+        </section>
+
+        <section class="section section--reading" id="further-reading">
+          <h2>Further reading</h2>
+          <ul class="reading-list">
+            <li><strong>Man pages:</strong> <code>io_uring_enter(2)</code> (the <code>IORING_OP_READ</code> / <code>IORING_OP_WRITE</code> entries and the SQE field table), <code>io_uring_prep_read(3)</code>, <code>open(2)</code> (the "O_DIRECT" section in NOTES, on alignment), <code>statx(2)</code> (<code>STATX_DIOALIGN</code>), <code>pread(2)</code>.</li>
+            <li><strong>io_uring, the issue path:</strong> <code>io_uring/io_uring.c</code> (<code>io_submit_sqes</code>, <code>io_issue_sqe</code>, <code>io_queue_async</code>, <code>io_queue_iowq</code>); <code>io_uring/rw.c</code> (<code>io_read</code>, <code>__io_read</code>, <code>io_rw_should_retry</code>, <code>io_complete_rw</code>); <code>io_uring/io-wq.c</code> (the worker pool, the threads named <code>iou-wrk-&lt;pid&gt;</code>).</li>
+            <li><strong>Page cache &amp; direct I/O:</strong> <code>mm/filemap.c</code> (<code>filemap_read</code>, <code>kiocb_write_and_wait</code>), <code>fs/iomap/direct-io.c</code> (<code>iomap_dio_rw</code>, and the <code>IOCB_NOWAIT</code> checks), <code>fs/ext4/file.c</code> (<code>ext4_file_read_iter</code>, <code>ext4_dio_read_iter</code>).</li>
+            <li><strong>Block layer:</strong> <code>block/blk-mq.c</code> (<code>blk_mq_submit_bio</code>), <code>block/blk-mq-cpumap.c</code> (CPU → hardware queue mapping), the kernel doc <code>Documentation/block/blk-mq.rst</code>.</li>
+            <li><strong>NVMe:</strong> <code>drivers/nvme/host/pci.c</code> (<code>nvme_queue_rq</code>, <code>nvme_irq</code>, <code>nvme_setup_io_queues</code>); the <em>NVM Express Base Specification</em>, "Queuing Model" chapter (submission/completion queues, doorbells, phase tag).</li>
+            <li><strong>Design:</strong> Jens Axboe, <em>Efficient IO with io_uring</em> (<a href="https://kernel.dk/io_uring.pdf" target="_blank" rel="noopener">kernel.dk/io_uring.pdf</a>). The "why" behind the ring, from its author.</li>
+          </ul>
+        </section>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Stage navigation">
+        <a class="stage-nav__link stage-nav__link--prev" href="04-batching-and-pressure.html">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">Stage 04 · Batching &amp; pressure</span>
+        </a>
+        <a class="stage-nav__link stage-nav__link--next" href="06-echo-on-the-ring.html">
+          <span class="stage-nav__dir">Next →</span>
+          <span class="stage-nav__title">Stage 06 · Echo on the ring</span>
+        </a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="../index.html">Course home</a></p>
+  </footer>
+</body>
+</html>

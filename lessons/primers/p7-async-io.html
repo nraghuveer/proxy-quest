@@ -1,0 +1,838 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>P7 · Async I/O in Zig 0.16: std.Io — Proxy Quest</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/lesson.js" defer></script>
+</head>
+<body data-stage="primers/p7">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="../index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="../index.html">Zig Primers</a></li>
+          <li aria-current="page">P7</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Course stages">
+      <nav aria-label="Zig primers">
+        <p class="sidebar__title">ZIG PRIMERS</p>
+        <ol class="stage-list">
+          <li class="stage-item" data-stage="primers/p1"><a href="p1-interfaces.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P1</span><span class="stage-name">Interfaces</span></a></li>
+          <li class="stage-item" data-stage="primers/p2"><a href="p2-errors.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P2</span><span class="stage-name">Errors in depth</span></a></li>
+          <li class="stage-item" data-stage="primers/p3"><a href="p3-pointers-layout.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P3</span><span class="stage-name">Pointers &amp; layout</span></a></li>
+          <li class="stage-item" data-stage="primers/p4"><a href="p4-atomics.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P4</span><span class="stage-name">Atomics &amp; memory model</span></a></li>
+          <li class="stage-item" data-stage="primers/p5"><a href="p5-comptime.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P5</span><span class="stage-name">comptime &amp; generics</span></a></li>
+          <li class="stage-item" data-stage="primers/p6"><a href="p6-allocators.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P6</span><span class="stage-name">Allocators</span></a></li>
+          <li class="stage-item is-current" data-stage="primers/p7"><a href="p7-async-io.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P7</span><span class="stage-name">Async I/O (std.Io)</span></a></li>
+          <li class="stage-item" data-stage="primers/p8"><a href="p8-packed-bits.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P8</span><span class="stage-name">Packed structs &amp; bits</span></a></li>
+        </ol>
+        <p><a href="../01-xray/00-zig-catchup.html">← Back to Project 1 · X-Ray</a></p>
+        <p><a href="../index.html">Course home</a></p>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">PRIMER P7</p>
+          <h1>Async I/O in Zig 0.16: <code>std.Io</code></h1>
+          <p class="lead">You have already used <code>std.Io</code> without thinking about it much. In stage 00, <code>main</code> got an <code>init.io</code>, and you passed it to <code>Io.File.Writer.init(.stdout(), init.io, &amp;buf)</code>. That value is the centre of Zig 0.16's whole I/O story. It does files, sockets, clocks, randomness, mutexes, and also <code>async</code>, <code>await</code>, and <code>cancel</code>.</p>
+          <p class="lesson-meta"><span>Zig Primers · P7</span><span class="meta-time">~25 min</span></p>
+          <ul class="chips">
+            <li class="chip">std.Io interface</li>
+            <li class="chip">async vs concurrent</li>
+            <li class="chip">Future, Group, Select</li>
+            <li class="chip">cancelation points</li>
+            <li class="chip">Threaded vs Evented backends</li>
+            <li class="chip">fibers over io_uring</li>
+          </ul>
+          <p class="lesson-meta"><span>Used in:</span>
+            <a href="../01-xray/00-zig-catchup.html">Stage 00 · Zig 0.16 catch-up</a>,
+            <a href="../01-xray/02-mapping-the-rings.html">Stage 02 · Mapping the rings</a>,
+            <a href="../01-xray/03-first-light-nop.html">Stage 03 · First light: NOP</a>,
+            <a href="../01-xray/04-batching-and-pressure.html">Stage 04 · Batching &amp; pressure</a>,
+            <a href="../01-xray/06-echo-on-the-ring.html">Stage 06 · Echo on the ring</a>,
+            <a href="../01-xray/08-xray-vision.html">Stage 08 · X-Ray vision</a>
+          </p>
+        </header>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+        <p>This primer explains what that <code>io</code> value is, how Zig got here, what <code>io.async</code> and <code>io.concurrent</code> actually promise, how cancelation works, and which backends exist in 0.16.0, including which ones really work. At the end we open <code>std/Io/Uring.zig</code> and find the same ring you are building in Project 1.</p>
+
+        <aside class="callout callout--note">
+          <p class="callout__title">Note</p>
+          <p>Everything here was checked against the 0.16.0 standard library source (<code>lib/zig/std/Io.zig</code> and <code>lib/zig/std/Io/*.zig</code>) and the examples were run with <code>zig 0.16.0</code> on macOS and on Linux (Docker). Line numbers refer to that release.</p>
+        </aside>
+
+        <section class="section section--goal" id="tldr">
+          <h2>TL;DR</h2>
+          <ul>
+            <li><code>std.Io</code> is an <strong>interface value</strong>, <code>{ userdata, vtable }</code>, exactly like <code>std.mem.Allocator</code>. Code that does I/O takes an <code>io: Io</code> parameter. The application picks the implementation once, in <code>main</code>.</li>
+            <li><code>io.async(f, args)</code> returns a <code>Future(R)</code>. It <strong>may run <code>f</code> right away</strong>, inline. Use it when overlapping is <em>nice to have</em>. <code>io.concurrent(f, args)</code> <strong>guarantees</strong> <code>f</code> runs at the same time as the caller, or fails with <code>error.ConcurrencyUnavailable</code>. Use it when overlapping is <em>required</em> for correctness.</li>
+            <li>Every future must end with <code>future.await(io)</code> or <code>future.cancel(io)</code>. Both are idempotent, so <code>defer _ = f.cancel(io) catch {};</code> is the standard cleanup idiom. Cancelation shows up as <code>error.Canceled</code> at the task's next <strong>cancelation point</strong> (any <code>Io</code> call whose error set has <code>Canceled</code>).</li>
+            <li>In 0.16.0, <code>Io.Threaded</code> (a thread pool doing blocking syscalls) is the complete, default backend. <code>Io.Evented</code> (fibers over io_uring, kqueue or Grand Central Dispatch) is <strong>experimental</strong>: <code>Io.Uring</code> does not even compile in 0.16.0, <code>Io.Kqueue</code> is stale, <code>Io.Dispatch</code> is partial.</li>
+            <li><code>Io.Uring</code> runs a per-thread <code>std.os.linux.IoUring</code>. That is the setup, mmap, SQE, submit, and reap code you are writing by hand in stages 01 to 04.</li>
+          </ul>
+        </section>
+
+        <section class="section section--concept" id="a-short-history-from-keywords-to-an-interface">
+          <h2>A short history: from keywords to an interface</h2>
+          <p>Zig has had async I/O twice.</p>
+
+          <p><strong>The first design (0.5 to 0.10)</strong> made <code>async</code>, <code>await</code>, <code>suspend</code>, <code>resume</code> and <code>nosuspend</code> language keywords. The compiler turned any function containing a suspend point into a <em>stackless coroutine</em> (a state machine in a heap-allocated frame), and the async-ness spread to callers automatically. You could flip a global <code>io_mode = .evented</code> and the same std code would switch from blocking to an event loop. It was clever. It was also hard to implement, hard to debug, and tied to the old C++ compiler (stage1). When the self-hosted compiler replaced stage1, the async feature did not come along. From <strong>0.11</strong> on, Zig had no async/await at all.</p>
+
+          <p><strong>The second design (0.16)</strong> moves async out of the language and into the standard library. There are no keywords. In 0.16 <code>async</code> and <code>await</code> are plain identifiers: <code>Io.async</code> is a function, <code>Future.await</code> is a method, and you can even name a struct field <code>async</code>. Concurrency is a <em>capability of an <code>Io</code> value</em>, in the same way that allocation is a capability of an <code>Allocator</code> value.</p>
+
+          <pre class="diagram"> 0.5 ─ 0.10                          0.11 ─ 0.15                 0.16
+ ┌───────────────────────────┐   ┌───────────────────────┐   ┌──────────────────────────────┐
+ │ async/await KEYWORDS      │   │ no async at all       │   │ std.Io INTERFACE             │
+ │ stackless frames          │──▶│ (stage1 removed)      │──▶│ io.async / io.concurrent     │
+ │ global io_mode = .evented │   │ 0.15: new Io.Writer / │   │ Future, Group, Select, Batch │
+ │ inferred "async-ness"     │   │       Io.Reader       │   │ backends: Threaded, Evented  │
+ └───────────────────────────┘   └───────────────────────┘   └──────────────────────────────┘</pre>
+        </section>
+
+        <section class="section section--concept" id="io-is-an-interface-you-pass-around">
+          <h2><code>Io</code> is an interface you pass around</h2>
+          <p>Here is the top of <code>std/Io.zig</code>, trimmed:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/zig/std/Io.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/zig/std/Io.zig (0.16.0, excerpt)
+userdata: ?*anyopaque,
+vtable: *const VTable,
+
+pub const VTable = struct {
+    async: *const fn (userdata: ?*anyopaque, result: []u8, result_alignment: std.mem.Alignment,
+        context: []const u8, context_alignment: std.mem.Alignment,
+        start: *const fn (context: *const anyopaque, result: *anyopaque) void) ?*AnyFuture,
+    concurrent: *const fn (...) ConcurrentError!*AnyFuture,
+    await: *const fn (...) void,
+    cancel: *const fn (...) void,
+    groupAsync: ..., groupConcurrent: ..., groupAwait: ..., groupCancel: ...,
+    futexWait: ..., futexWake: ...,
+    operate: ..., batchAwaitAsync: ..., batchAwaitConcurrent: ..., batchCancel: ...,
+    dirOpenFile: ..., fileReadPositional: ..., fileWritePositional: ...,
+    now: ..., sleep: ..., random: ...,
+    netListenIp: ..., netAccept: ..., netConnectIp: ..., netRead: ..., netWrite: ...,
+    // ...109 function pointers in total
+};</code></pre>
+          </figure>
+
+          <p>It is two words, a context pointer and a table of function pointers. That is the <code>Allocator</code> shape (see the allocators primer), scaled up to every syscall-shaped thing a program does. The doc comment at the top of the file lists the scope: file system, networking, processes, time and sleeping, randomness, async/await/concurrent/cancel, queues, wait groups and select, mutexes, futexes, events, conditions, and memory-mapped files.</p>
+
+          <p>The convention matches allocators too:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th></th><th><code>Allocator</code></th><th><code>Io</code></th></tr>
+              </thead>
+              <tbody>
+                <tr><td>Who chooses the implementation</td><td>the application (<code>main</code>)</td><td>the application (<code>main</code>)</td></tr>
+                <tr><td>How library code gets one</td><td>a <code>gpa: Allocator</code> parameter</td><td>an <code>io: Io</code> parameter</td></tr>
+                <tr><td>Juicy main hands you</td><td><code>init.gpa</code>, <code>init.arena</code></td><td><code>init.io</code></td></tr>
+                <tr><td>Test default</td><td><code>std.testing.allocator</code></td><td><code>std.testing.io</code></td></tr>
+                <tr><td>"Just give me one" escape hatch</td><td><code>std.heap.page_allocator</code></td><td><code>Io.Threaded.global_single_threaded</code> (docs say: avoid)</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>Juicy main builds it in <code>std/start.zig</code>:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/zig/std/start.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/zig/std/start.zig (0.16.0, excerpt from callMain)
+var threaded: std.Io.Threaded = .init(gpa, .{
+    .argv0 = .init(.{ .vector = args }),
+    .environ = .{ .block = environ },
+});
+defer threaded.deinit();
+// ...
+return wrapMain(root.main(.{
+    // ...
+    .gpa = gpa,
+    .io = threaded.io(),
+    // ...
+}));</code></pre>
+          </figure>
+
+          <p>So <strong><code>init.io</code> is an <code>Io.Threaded</code></strong> on every target that has threads. Its <code>gpa</code> argument is used only to allocate future and group closures.</p>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p>In Project 1 you will build the ring with raw syscalls and pass <code>*Ring</code> around. You will notice that your <code>ops.zig</code> helpers never touch <code>std.Io</code>. That is deliberate: std.Io is the <em>portable</em> layer above rings, and you are building the layer below it. Project 1 still uses <code>std.Io</code> for output (<code>std.Io.Writer</code>), tests use <code>std.testing.io</code>, and <code>main.zig</code> threads <code>init.io</code> into every writer.</p>
+          </aside>
+        </section>
+
+        <section class="section section--concept" id="io-async-and-future">
+          <h2><code>io.async</code> and <code>Future</code></h2>
+          <p>Here is the signature, from <code>Io.zig</code> line 2326:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/zig/std/Io.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/zig/std/Io.zig (0.16.0)
+pub fn async(
+    io: Io,
+    function: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(function)),
+) Future(@typeInfo(@TypeOf(function)).@"fn".return_type.?)</code></pre>
+          </figure>
+
+          <p>You pass a function and a tuple of its arguments, and you get back a <code>Future(R)</code> where <code>R</code> is the function's return type, including its error union. <code>Future</code> is tiny:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/zig/std/Io.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/zig/std/Io.zig (0.16.0, trimmed)
+pub fn Future(Result: type) type {
+    return struct {
+        any_future: ?*AnyFuture,
+        result: Result,
+
+        pub fn cancel(f: *@This(), io: Io) Result { ... } // request cancel, then await
+        pub fn await(f: *@This(), io: Io) Result { ... }  // block until done
+    };
+}</code></pre>
+          </figure>
+
+          <p>Look at how <code>async</code> is implemented. It is a lesson in comptime type erasure (see the comptime primer):</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/zig/std/Io.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/zig/std/Io.zig (0.16.0, body of Io.async)
+const Result = @typeInfo(@TypeOf(function)).@"fn".return_type.?;
+const Args = @TypeOf(args);
+const TypeErased = struct {
+    fn start(context: *const anyopaque, result: *anyopaque) void {
+        const args_casted: *const Args = @ptrCast(@alignCast(context));
+        const result_casted: *Result = @ptrCast(@alignCast(result));
+        result_casted.* = @call(.auto, function, args_casted.*);
+    }
+};
+var future: Future(Result) = undefined;
+future.any_future = io.vtable.async(
+    io.userdata,
+    @ptrCast(&amp;future.result), .of(Result),
+    @ptrCast(&amp;args), .of(Args),
+    TypeErased.start,
+);
+return future;</code></pre>
+          </figure>
+
+          <p>The generic layer is a dozen lines. It turns your typed function into a <code>start(context, result)</code> thunk plus some bytes, and hands those to the vtable. The backend copies the argument bytes, runs <code>start</code> somewhere (a pool thread, a fiber, or right now), and the result bytes land in <code>future.result</code>.</p>
+
+          <p>Note the return type of <code>vtable.async</code>, which is <code>?*AnyFuture</code>. <code>null</code> means "I already ran it, the result is filled in". In that case <code>await</code> returns <code>f.result</code> without calling the backend at all:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/zig/std/Io.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/zig/std/Io.zig (0.16.0)
+pub fn await(f: *@This(), io: Io) Result {
+    const any_future = f.any_future orelse return f.result;
+    io.vtable.await(io.userdata, any_future, @ptrCast(&amp;f.result), .of(Result));
+    f.any_future = null;
+    return f.result;
+}</code></pre>
+          </figure>
+        </section>
+
+        <section class="section section--concept" id="async-versus-concurrent">
+          <h2><code>async</code> versus <code>concurrent</code>: the most important distinction</h2>
+          <p>The doc comments are precise, so here they are verbatim:</p>
+
+          <blockquote>
+            <p><strong><code>async</code></strong>: Calls <code>function</code> with <code>args</code>, such that the return value of the function is not guaranteed to be available until <code>await</code> is called. <code>function</code> <em>may</em> be called immediately, before <code>async</code> returns. This has weaker guarantees than <code>concurrent</code>, making more portable and reusable.</p>
+          </blockquote>
+
+          <blockquote>
+            <p><strong><code>concurrent</code></strong>: Calls <code>function</code> with <code>args</code>, such that the return value of the function is not guaranteed to be available until <code>await</code> is called, allowing the caller to progress while waiting for any <code>Io</code> operations. This has stronger guarantee than <code>async</code>, placing restrictions on what kind of <code>Io</code> implementations are supported. By calling <code>async</code> instead, one allows, for example, stackful single-threaded blocking I/O.</p>
+          </blockquote>
+
+          <p>Put another way:</p>
+
+          <ul>
+            <li><strong>Asynchrony</strong> means "these operations do not depend on each other's order". Running them back to back is still correct, just slower. Saving a file and fetching a URL are asynchronous to each other.</li>
+            <li><strong>Concurrency</strong> means "these must make progress <em>at the same time</em> or the program is wrong". A server task and a client task in the same process are concurrent: if the client runs to completion first, it waits forever for a server that has not started.</li>
+          </ul>
+
+          <p><code>io.async</code> expresses asynchrony and is infallible. A backend is allowed to just call the function. <code>io.concurrent</code> expresses concurrency and can fail:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/zig/std/Io.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/zig/std/Io.zig (0.16.0)
+pub const ConcurrentError = error{
+    /// May occur due to a temporary condition such as resource exhaustion, or
+    /// to the Io implementation not supporting concurrency.
+    ConcurrencyUnavailable,
+};</code></pre>
+          </figure>
+
+          <p>You can watch both behaviours with the single-threaded <code>Io</code>, which has no concurrency at all:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p7_semantics_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p7_semantics_test.zig (excerpt)
+test "single-threaded Io: async runs inline, concurrent refuses" {
+    var st: Io.Threaded = .init_single_threaded;
+    const io = st.io();
+    // async still works: the function simply runs before async returns.
+    var f = io.async(slowAdd, .{ io, 40, 2 });
+    try testing.expectEqual(@as(u32, 42), try f.await(io));
+    // concurrent cannot be honoured, and says so instead of deadlocking.
+    try testing.expectError(error.ConcurrencyUnavailable, io.concurrent(slowAdd, .{ io, 1, 1 }));
+}</code></pre>
+          </figure>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p>The <code>Io.Threaded</code> source shows that <code>async</code> really does degrade. In <code>Threaded.async</code> (Threaded.zig line 2074), if the future's closure cannot be allocated, or <code>busy_count &gt;= async_limit</code>, or spawning a thread fails, the backend calls <code>start(context.ptr, result.ptr)</code> on the spot and returns <code>null</code>. The default <code>async_limit</code> is <em>CPU count minus one</em>. On a 4-core box, the 4th simultaneous <code>io.async</code> runs inline. <code>concurrent_limit</code> defaults to <code>.unlimited</code>, so <code>concurrent</code> keeps spawning threads.</p>
+          </aside>
+        </section>
+
+        <section class="section section--concept" id="a-working-example">
+          <h2>A working example: fetch, sleep and write at once</h2>
+          <p>Here is the demo. It does three independent jobs: fetch a reply from a TCP server, sleep 200 ms, and write a file. The server is a fourth task in the same process.</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p7_async_main.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p7_async_main.zig
+// p7_async_main.zig: fetch + sleep + write, all in flight at once.
+// Run: zig run p7_async_main.zig
+const std = @import("std");
+const Io = std.Io;
+
+/// A one-shot "upstream": accept a single connection, send a canned reply.
+fn upstream(io: Io, server: *Io.net.Server) !void {
+    const conn = try server.accept(io);
+    defer conn.close(io);
+    var buf: [128]u8 = undefined;
+    var w = conn.writer(io, &amp;buf);
+    try io.sleep(.fromMilliseconds(150), .awake); // pretend to be slow
+    try w.interface.writeAll("HTTP/1.0 200 OK\r\n\r\nhello from upstream");
+    try w.interface.flush();
+}
+
+/// "Fetch": connect, read until EOF, return the body (caller frees).
+fn fetch(io: Io, gpa: std.mem.Allocator, addr: Io.net.IpAddress) ![]u8 {
+    const stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var buf: [256]u8 = undefined;
+    var r = stream.reader(io, &amp;buf);
+    return r.interface.allocRemaining(gpa, .limited(4096));
+}
+
+/// "Sleep": the cheapest possible I/O-bound task.
+fn nap(io: Io, ms: i64) !i64 {
+    try io.sleep(.fromMilliseconds(ms), .awake);
+    return ms;
+}
+
+/// "Write": put a file on disk, report how many bytes landed.
+fn save(io: Io, path: []const u8, data: []const u8) !usize {
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
+    return data.len;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io; // juicy main hands us the default Io (Io.Threaded)
+    const gpa = init.gpa;
+
+    // Bind to an ephemeral loopback port; the kernel picks the number.
+    const any: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try any.listen(io, .{});
+    defer server.deinit(io);
+    const addr = server.socket.address; // now holds the real port
+
+    const t0 = Io.Timestamp.now(io, .awake);
+
+    // The server MUST run at the same time as the client, or the client's
+    // connect/read would wait forever. That is a concurrency requirement,
+    // so we ask for it explicitly with `concurrent`.
+    var up = try io.concurrent(upstream, .{ io, &amp;server });
+    defer up.cancel(io) catch {};
+
+    // These three only *benefit* from overlapping, so `async` is enough.
+    var body = io.async(fetch, .{ io, gpa, addr });
+    defer if (body.cancel(io)) |b| gpa.free(b) else |_| {};
+    var sleeper = io.async(nap, .{ io, 200 });
+    defer _ = sleeper.cancel(io) catch {};
+    var writer = io.async(save, .{ io, "p7-demo.txt", "written while we waited\n" });
+    defer _ = writer.cancel(io) catch {};
+
+    const got = try body.await(io);
+    const slept = try sleeper.await(io);
+    const wrote = try writer.await(io);
+    try up.await(io);
+
+    const elapsed = t0.untilNow(io, .awake).toMilliseconds();
+    std.debug.print("fetched: {s}\n", .{got[std.mem.indexOf(u8, got, "\r\n\r\n").? + 4 ..]});
+    std.debug.print("slept:   {d}ms\n", .{slept});
+    std.debug.print("wrote:   {d} bytes\n", .{wrote});
+    std.debug.print("total:   {d}ms (sequential would be &gt;= 350ms)\n", .{elapsed});
+
+    try Io.Dir.cwd().deleteFile(io, "p7-demo.txt");
+}</code></pre>
+          </figure>
+
+          <p>Output (macOS, Apple silicon; the Linux container prints the same apart from a millisecond or two):</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">output</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">fetched: hello from upstream
+slept:   200ms
+wrote:   24 bytes
+total:   204ms (sequential would be &gt;= 350ms)</code></pre>
+          </figure>
+
+          <p>Things to notice:</p>
+
+          <ol>
+            <li><strong>None of the task functions know they are tasks.</strong> <code>fetch</code>, <code>nap</code> and <code>save</code> are ordinary functions that take <code>io</code>. You could call <code>fetch(io, gpa, addr)</code> directly and it would block until done. <em>The caller</em> decides whether the call overlaps other work, by writing <code>io.async(fetch, .{...})</code> instead of <code>fetch(...)</code>.</li>
+            <li><strong>Arguments are a tuple and are copied.</strong> <code>.{ io, gpa, addr }</code> is copied into the backend's closure storage. Pointers inside the tuple (<code>&amp;server</code>) must stay valid until the task finishes.</li>
+            <li><strong>The <code>defer ... cancel</code> lines run after the <code>await</code>s.</strong> That is fine, because both methods are idempotent: once a future has been awaited, <code>cancel</code> just returns the cached result. In the <code>body</code> case the cached result is the allocated slice, which is why the defer frees it. If an early <code>try</code> had returned, the same defer would cancel a still-running fetch and free whatever it managed to return.</li>
+            <li><strong><code>upstream</code> uses <code>concurrent</code>.</strong> With <code>async</code> on a backend that ran it inline, <code>server.accept</code> would block forever waiting for a client that has not been started.</li>
+          </ol>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p><code>std.debug.print</code> writes straight to stderr without going through <code>io</code>. That is fine for a demo. For real output, use an <code>Io.File.Writer</code> as in stage 00, and remember to <code>flush()</code>.</p>
+          </aside>
+        </section>
+
+        <section class="section section--concept" id="cancelation">
+          <h2>Cancelation</h2>
+          <p>Cancelation in <code>std.Io</code> is <strong>cooperative and point-based</strong>. From the <code>Future.cancel</code> doc comment:</p>
+
+          <blockquote>
+            <p>Equivalent to <code>await</code> but places a cancelation request. This causes the task to receive <code>error.Canceled</code> from its next "cancelation point" (if any). A cancelation point is a call to a function in <code>Io</code> which can return <code>error.Canceled</code>.</p>
+            <p>After cancelation of a task is requested, only the next cancelation point in that task will return <code>error.Canceled</code>: future points will not re-signal the cancelation. As such, it is usually a bug to ignore <code>error.Canceled</code>.</p>
+          </blockquote>
+
+          <p>The error set is tiny: <code>pub const Cancelable = error{ Canceled };</code>. Almost every <code>Io</code> function has it: <code>sleep</code>, <code>futexWait</code>, <code>Mutex.lock</code>, file and socket reads and writes, <code>Group.await</code>. Pure computation does not.</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p7_semantics_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p7_semantics_test.zig (excerpt)
+fn sleepForever(io: Io) Io.Cancelable!void {
+    try io.sleep(.fromSeconds(3600), .awake); // a cancelation point
+    unreachable; // we never get here: the sleep returns error.Canceled
+}
+
+test "cancel interrupts a task at its next cancelation point" {
+    const io = testing.io;
+    const t0 = Io.Timestamp.now(io, .awake);
+    var f = try io.concurrent(sleepForever, .{io});
+    try io.sleep(.fromMilliseconds(10), .awake);
+    try testing.expectError(error.Canceled, f.cancel(io));
+    // We did not wait an hour.
+    try testing.expect(t0.untilNow(io, .awake).toMilliseconds() &lt; 1000);
+}</code></pre>
+          </figure>
+
+          <p>How does a <em>blocking</em> <code>clock_nanosleep</code> on a pool thread get interrupted? <code>Io.Threaded</code> installs a do-nothing handler for <code>SIGIO</code> (Threaded.zig line 1653: "This causes sending <code>posix.SIG.IO</code> to thread to interrupt blocking syscalls, returning <code>posix.E.INTR</code>"). To cancel, it signals the worker thread with <code>pthread_kill</code> (or <code>tgkill</code> without pthreads). The syscall returns <code>EINTR</code>, and the loop around it calls <code>syscall.checkCancel()</code>, which turns the interruption into <code>error.Canceled</code>. A signal can arrive just <em>before</em> the syscall starts and be missed, so <code>signalCanceledSyscall</code> (Threaded.zig line 1264) is retried with exponential backoff starting at 1 µs. <code>Io.Uring</code> does it differently: it submits an io_uring <code>ASYNC_CANCEL</code> for the fiber's pending SQE (you will meet that op in Project 2).</p>
+
+          <p>There are three escape hatches:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>Function</th><th>What it does</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>io.checkCancel()</code></td><td>A pure cancelation point. Sprinkle it into long CPU-bound loops.</td></tr>
+                <tr><td><code>io.recancel()</code></td><td>"I caught <code>error.Canceled</code> and handled part of it. Re-arm it so the next point fires again."</td></tr>
+                <tr><td><code>io.swapCancelProtection(.blocked)</code></td><td>Turns off cancelation points for a critical section. Restore the old value afterwards.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/zig/std/Io.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/zig/std/Io.zig (0.16.0, doc example for swapCancelProtection)
+const old_cancel_protect = io.swapCancelProtection(.blocked);
+defer _ = io.swapCancelProtection(old_cancel_protect);
+doSomeWork() catch |err| switch (err) {
+    error.Canceled =&gt; unreachable,
+};</code></pre>
+          </figure>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p>This is the same cancelation model io_uring gives you, one layer up. In the kernel, an <code>IORING_OP_ASYNC_CANCEL</code> is a <em>request</em>. The target op may complete normally anyway, or complete with <code>-ECANCELED</code>, and you must still reap its CQE. In stage 07 you will see the same idea by hand: on teardown you <code>shutdown()</code> both sockets to wake the pending RECVs, then wait until <code>inflight == 0</code> before freeing the session. A request, then a wait for the in-flight work to drain.</p>
+          </aside>
+        </section>
+
+        <section class="section section--concept" id="many-tasks-group-select-batch">
+          <h2>Many tasks: <code>Group</code>, <code>Select</code>, <code>Batch</code></h2>
+
+          <h3><code>Io.Group</code>: fire and await as a whole</h3>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p7_semantics_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p7_semantics_test.zig (excerpt)
+var hits: std.atomic.Value(u32) = .init(0);
+
+fn worker(io: Io, n: u32) Io.Cancelable!void {
+    try io.sleep(.fromMilliseconds(5 * n), .awake);
+    _ = hits.fetchAdd(1, .monotonic);
+}
+
+test "Group: fire off N tasks, await them as a whole" {
+    const io = testing.io;
+    hits.store(0, .monotonic);
+    var group: Io.Group = .init;
+    defer group.cancel(io); // safe even after await (idempotent)
+    for (0..8) |i| group.async(io, worker, .{ io, @as(u32, @intCast(i)) });
+    try group.await(io);
+    try testing.expectEqual(@as(u32, 8), hits.load(.monotonic));
+}</code></pre>
+          </figure>
+
+          <p>The rules, from the source:</p>
+
+          <ul>
+            <li>Group task functions must return something that coerces to <code>Cancelable!void</code>. A task's <code>error.Canceled</code> is swallowed: the group is a "cancelation propagation boundary".</li>
+            <li><code>group.async(...)</code> returns <code>void</code> and <code>group.concurrent(...)</code> returns <code>ConcurrentError!void</code>. There is no per-task future.</li>
+            <li>Each task's resources are freed <strong>when that task returns</strong>, so a long-lived group that you keep adding <code>concurrent</code> tasks to does not leak. (Think accept loop: one task per connection.)</li>
+            <li>But "asynchronous tasks are not guaranteed to run until <code>Group.await</code> or <code>Group.cancel</code> is called". So always await or cancel a group.</li>
+          </ul>
+
+          <h3><code>Io.Select(U)</code>: wait for whichever finishes first</h3>
+          <p><code>Select</code> is a <code>Group</code> plus a queue. You give it a tagged union with one field per kind of task. <code>await</code> hands you the first result that comes back, already wrapped in the right tag.</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p7_semantics_test.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p7_semantics_test.zig (excerpt)
+test "Select: race two tasks, take the winner, cancel the loser" {
+    const io = testing.io;
+    const Race = union(enum) { fast: Io.Cancelable![]const u8, slow: Io.Cancelable!u64 };
+    var buf: [2]Race = undefined;
+    var sel: Io.Select(Race) = .init(io, &amp;buf);
+    defer sel.cancelDiscard();
+    try sel.concurrent(.fast, fast, .{io});
+    try sel.concurrent(.slow, slow, .{io});
+    switch (try sel.await()) {
+        .fast =&gt; |r| try testing.expectEqualStrings("fast", try r),
+        .slow =&gt; return error.TestUnexpectedResult,
+    }
+}</code></pre>
+          </figure>
+
+          <p><code>cancelDiscard</code> throws away results that are still outstanding. If the tasks can return resources that need freeing (allocated buffers, open sockets), call <code>sel.cancel()</code> in a loop until it returns <code>null</code>, and free each result it hands back.</p>
+
+          <h3><code>Io.Batch</code> and <code>Io.Operation</code>: the SQ/CQ of std.Io</h3>
+          <p>Below futures there is a lower-level API that looks a lot like a ring:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/zig/std/Io.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/zig/std/Io.zig (0.16.0, shape of the API)
+pub const Operation = union(enum) {
+    file_read_streaming: FileReadStreaming,
+    file_write_streaming: FileWriteStreaming,
+    device_io_control: DeviceIoControl,
+    net_receive: NetReceive,
+    // ...
+};
+pub fn operate(io: Io, operation: Operation) Cancelable!Operation.Result;
+pub fn operateTimeout(io: Io, operation: Operation, timeout: Timeout) OperateTimeoutError!Operation.Result;
+
+pub const Batch = struct {
+    pub fn init(storage: []Operation.Storage) Batch;               // a fixed "SQ"
+    pub fn add(batch: *Batch, operation: Operation) u32;           // like getting + prepping an SQE
+    pub fn awaitAsync(batch: *Batch, io: Io) Cancelable!void;      // like io_uring_enter(min_complete=1)
+    pub fn awaitConcurrent(batch: *Batch, io: Io, timeout: Timeout) AwaitConcurrentError!void;
+    pub fn next(batch: *Batch) ?Completion;                        // like reaping a CQE: { index, result }
+    pub fn cancel(batch: *Batch, io: Io) void;
+};</code></pre>
+          </figure>
+
+          <p>The returned <code>index</code> plays the role of <code>user_data</code>, and <code>Completion.result</code> plays the role of <code>cqe.res</code>. On <code>Io.Uring</code>, a batch really is a set of SQEs.</p>
+        </section>
+
+        <section class="section section--concept" id="function-coloring">
+          <h2>"Function coloring", and how <code>std.Io</code> sidesteps it</h2>
+          <p>Bob Nystrom's 2015 essay <em>What Color is Your Function?</em> describes the problem: in many languages an <code>async</code> function can only be awaited from another <code>async</code> function. The "red" functions infect their callers, and the ecosystem splits into sync and async versions of every library.</p>
+
+          <p><code>std.Io</code> avoids this in three ways:</p>
+
+          <ol>
+            <li><strong>No function signature changes.</strong> <code>fetch</code> above is not "an async function". It is a function that does I/O through <code>io</code>. Whether a call overlaps other work is decided at the <strong>call site</strong> (<code>io.async(fetch, ...)</code> versus <code>fetch(...)</code>), not in the callee's type.</li>
+            <li><strong>The backend decides the mechanics.</strong> The same <code>fetch</code> runs on a pool thread with blocking <code>connect</code>/<code>read</code> under <code>Io.Threaded</code>, and on a fiber that yields to an io_uring event loop under <code>Io.Uring</code>. The function body does not change.</li>
+            <li><strong>Libraries stay reusable.</strong> A library that only uses <code>io.async</code> (never <code>concurrent</code>) works even on <code>init_single_threaded</code>, a WASI target, or an embedded <code>Io</code> you write yourself.</li>
+          </ol>
+
+          <p>To be fair, <code>io: Io</code> is still a parameter you have to thread through, just as <code>gpa: Allocator</code> is. A function that wants to do I/O needs to be handed an <code>io</code>. That is an explicit dependency, though, not a color. It does not change how the function is called, and any function can call any other function.</p>
+        </section>
+
+        <section class="section section--concept" id="the-backends-in-0-16-0">
+          <h2>The backends in 0.16.0</h2>
+
+          <pre class="diagram">                        your code: fn fetch(io: Io, ...)
+                                        │
+                              io.vtable.netConnectIp(...)
+                                        │
+        ┌───────────────────────────────┼─────────────────────────────────────┐
+        ▼                               ▼                                     ▼
+ ┌───────────────┐              ┌────────────────┐                ┌───────────────────────┐
+ │ Io.Threaded   │              │ Io.Evented     │  = Uring on Linux, Kqueue on *BSD,     │
+ │ thread pool + │              │ fibers + event │    Dispatch on Apple, void elsewhere   │
+ │ blocking      │              │ loop per thread│    (and only on aarch64/x86_64/riscv64)│
+ │ syscalls      │              └───────┬────────┘                └───────────────────────┘
+ │ COMPLETE,     │          ┌───────────┼──────────────┐
+ │ the default   │          ▼           ▼              ▼
+ └───────────────┘   ┌──────────┐ ┌──────────┐  ┌────────────┐
+                     │ Io.Uring │ │ Io.Kqueue│  │ Io.Dispatch│
+                     │ io_uring │ │ kqueue   │  │ libdispatch│
+                     └──────────┘ └──────────┘  └────────────┘
+                      experimental  stale        experimental</pre>
+
+          <h3><code>Io.Threaded</code>: complete, and the default</h3>
+          <ul>
+            <li>A pool of detached OS threads, spawned lazily, plus blocking syscalls.</li>
+            <li><code>Threaded.init(gpa, .{ .async_limit = ..., .concurrent_limit = ..., .stack_size = ... })</code>. The doc comment for <code>async_limit</code> says: "Until this limit, calls to <code>Io.async</code> when all threads are busy will cause a new thread to be spawned and permanently added to the pool. After this limit, calls to <code>Io.async</code> when all threads are busy run the task immediately." The default is CPU count minus one.</li>
+            <li><code>Threaded.init_single_threaded</code> and <code>Threaded.global_single_threaded</code>: no concurrency ("calls to <code>Io.VTable.concurrent</code> will fail with <code>error.ConcurrencyUnavailable</code>"), and cancel requests have no effect.</li>
+            <li>This is what <code>init.io</code> (juicy main) and <code>std.testing.io</code> give you. Every example in this primer ran on it, on macOS and on Linux.</li>
+          </ul>
+
+          <h3><code>Io.Evented</code>: fibers over an event loop, experimental</h3>
+          <p><code>Io.Evented</code> is a type alias that picks a backend for the target OS, but only if <code>Io.fiber.supported</code> (aarch64, riscv64, x86_64). Otherwise it is <code>void</code>.</p>
+
+          <p>All three evented backends use <strong>fibers</strong>: stackful coroutines. <code>std/Io/fiber.zig</code> has a hand-written <code>contextSwitch</code> in inline assembly that saves and restores just <code>sp</code>, <code>fp</code> and <code>pc</code> (<code>rsp</code>, <code>rbp</code>, <code>rip</code> on x86_64). When a fiber does I/O, it queues the operation, switches to the scheduler's "idle" context, and is switched back to when the completion arrives. Since each fiber has a real stack, <em>any</em> function can suspend at any depth, with no compiler-generated state machines. That is what lets these backends run the same uncolored code. (In <code>Uring.zig</code>, <code>Fiber.min_stack_size</code> is 60 MiB per fiber. Most of it is address space that is never touched, but it shows the cost model is different from a stackless state machine.)</p>
+
+          <p>What the 0.16.0 source actually says about each:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>Backend</th><th>Status in 0.16.0</th><th>Evidence</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>Io.Uring</code> (Linux)</td><td><strong>Experimental. Does not compile.</strong></td><td>Calling <code>ev.io()</code> on <code>aarch64-linux-musl</code> or <code>x86_64-linux-gnu</code> fails at <code>Uring.zig:2732</code> (an error-set mismatch in <code>dirOpenDir</code>). The networking entries (<code>netListenIp</code>, <code>netAccept</code>, <code>netConnectIp</code>, <code>netSend</code>, <code>netRead</code>, <code>netWrite</code>, ...) are <code>...Unavailable</code> stubs that return <code>error.NetworkDown</code>. 13 of its vtable entries are stubs.</td></tr>
+                <tr><td><code>Io.Kqueue</code> (BSDs)</td><td><strong>Stale.</strong></td><td>Its <code>io()</code> fills vtable fields that no longer exist (<code>fileWriteStreaming</code>), so it fails to compile. 56 lines carry <code>TODO</code> markers, many of them <code>@panic("TODO")</code>.</td></tr>
+                <tr><td><code>Io.Dispatch</code> (macOS etc.)</td><td><strong>Experimental.</strong></td><td><code>ev.io()</code> compiles and simple sleeps run, but <code>deinit</code> fails to compile in 0.16.0 (it passes an array pointer instead of a slice to <code>Allocator.free</code>), and 15 entries, all of networking, are <code>...Unavailable</code> stubs.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p>Do not build anything on <code>Io.Evented</code> in 0.16.0. It is there to read and to track. The <em>interface</em> is stable enough to code against today, and that is the point: write your code against <code>Io</code>, run it on <code>Io.Threaded</code> now, and swap the backend when the evented ones mature, without touching the code.</p>
+          </aside>
+        </section>
+
+        <section class="section section--concept" id="you-are-building-what-is-under-this">
+          <h2>You are building what is under this</h2>
+          <p>Now the payoff. <code>Io.Uring</code> does not talk to the kernel directly. Each scheduler thread owns a <code>std.os.linux.IoUring</code> (the std ring, which Project 1 bans for you). Read these side by side with your stages:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>Your stage</th><th>What you write</th><th>Where std does the same</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>01 Hello, ring fd</td><td><code>sys.setup</code> → <code>io_uring_setup</code></td><td><code>os/linux/IoUring.zig:39</code> <code>init_params</code>: checks power-of-two entries, calls <code>linux.io_uring_setup(entries, p)</code> at line 51, maps errno to errors</td></tr>
+                <tr><td>02 Mapping the rings</td><td><code>mmapShared</code> SQ/CQ ring + SQE array</td><td><code>IoUring.zig:1523</code> <code>SubmissionQueue.init</code>: asserts <code>IORING_FEAT_SINGLE_MMAP</code>, one <code>posix.mmap(... .SHARED, .POPULATE ..., IORING_OFF_SQ_RING)</code> sized <code>max(sq ring, cq ring)</code>, a second one at <code>IORING_OFF_SQES</code></td></tr>
+                <tr><td>03 First light</td><td>get SQE, publish tail with <strong>release</strong>, reap with <strong>acquire</strong></td><td><code>IoUring.zig:139</code> <code>get_sqe</code>; <code>:221</code> <code>flush_sq</code> copies indices into the SQ array, then <code>@atomicStore(u32, self.sq.tail, tail, .release)</code>; <code>:266</code> <code>cq_ready</code> uses <code>@atomicLoad(.acquire)</code></td></tr>
+                <tr><td>04 Batching &amp; pressure</td><td>SQ full → submit and retry</td><td><code>Io/Uring.zig:128</code> <code>Thread.enqueue</code>: <code>get_sqe() catch { thread.submit(); continue; }</code></td></tr>
+                <tr><td>04</td><td><code>submitAndWait(1)</code>, bulk reap</td><td><code>Io/Uring.zig:1147</code> <code>idle</code>: <code>submit_and_wait(1)</code>, then <code>copy_cqes</code> into a 256-entry stack buffer</td></tr>
+                <tr><td>06 Echo on the ring</td><td>encode state in <code>user_data</code></td><td><code>Io/Uring.zig:1093</code> <code>Completion.Userdata</code>: small enum values for special events, otherwise a <strong><code>*Fiber</code> pointer</strong> with tag bits in the low 2 bits (see the bits primer)</td></tr>
+                <tr><td>08 X-Ray vision</td><td><code>prepTimeout</code></td><td><code>Io/Uring.zig:4849</code> <code>sleep</code>: fills a <code>.TIMEOUT</code> SQE with <code>addr = @intFromPtr(&amp;timespec)</code>, <code>len = 1</code>, <code>user_data = @intFromPtr(fiber)</code>, then <code>ev.yield(...)</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>The main thread's ring is created with <code>IORING_SETUP_COOP_TASKRUN | IORING_SETUP_SINGLE_ISSUER</code> and a default of just <code>1 &lt;&lt; 3 = 8</code> entries (<code>InitOptions.log2_ring_entries = 3</code>). Worker threads attach to the main ring's async backend with <code>IORING_SETUP_ATTACH_WQ</code>.</p>
+
+          <p>Here is what a single <code>io.sleep</code> looks like on that backend:</p>
+
+          <pre class="diagram"> fiber F (your code)                 thread's idle loop                    kernel
+ ───────────────────                 ──────────────────                    ──────
+ io.sleep(100ms)
+   │ sqe = enqueue()   ── TIMEOUT, user_data = @intFromPtr(F) ──▶ SQ ring
+   │ yield(): contextSwitch ───────▶ run other ready fibers
+   ┆  (F is parked, its stack intact)  submit_and_wait(1) ────────────────▶ io_uring_enter
+   ┆                                                                        ...100ms...
+   ┆                                 copy_cqes() ◀──────────────────────── CQE{user_data=F,
+   ┆                                 low 2 bits == 0b00 → it's a *Fiber          res=-ETIME}
+   ┆                                 F.result = {res, flags}; mark F ready
+   │ ◀───────────── contextSwitch ── yield(F)
+ sleep returns</pre>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p>Your Project 1 proxy is a hand-rolled, single-threaded version of this loop. Where <code>Io.Uring</code> stores a <code>*Fiber</code> in <code>user_data</code> and <em>resumes a stack</em>, your proxy stores <code>(session, op)</code> and <em>calls <code>handle()</code></em>, a state machine. Fibers buy you straight-line code. State machines buy you zero stacks and total control over every SQE. You are learning the second one first, so the first one is no longer magic.</p>
+          </aside>
+        </section>
+
+        <section class="section section--task" id="try-it">
+          <h2>Try it</h2>
+
+          <h3>Exercise 1: a deadline</h3>
+          <p>Write <code>lookupWithTimeout(io, work_ms, limit_ms) !u32</code> that runs <code>slowLookup(io, work_ms)</code> (sleep, then return 42) but gives up with <code>error.Timeout</code> if it takes longer than <code>limit_ms</code>. The loser must be canceled before the function returns. Hint: <code>Io.Select</code> with two fields.</p>
+
+          <div class="hint-stack">
+            <details class="hint" data-tier="3">
+              <summary>Answer</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p7_exercises_test.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// examples/p7_exercises_test.zig (excerpt)
+fn slowLookup(io: Io, ms: i64) Io.Cancelable!u32 {
+    try io.sleep(.fromMilliseconds(ms), .awake);
+    return 42;
+}
+
+fn deadline(io: Io, ms: i64) Io.Cancelable!void {
+    try io.sleep(.fromMilliseconds(ms), .awake);
+}
+
+const Outcome = union(enum) {
+    value: Io.Cancelable!u32,
+    timeout: Io.Cancelable!void,
+};
+
+/// Exercise 1: run `slowLookup` with a time limit. Whoever finishes first
+/// wins; the loser is canceled before we return.
+fn lookupWithTimeout(io: Io, work_ms: i64, limit_ms: i64) !u32 {
+    var buf: [2]Outcome = undefined;
+    var sel: Io.Select(Outcome) = .init(io, &amp;buf);
+    defer sel.cancelDiscard();
+    try sel.concurrent(.value, slowLookup, .{ io, work_ms });
+    try sel.concurrent(.timeout, deadline, .{ io, limit_ms });
+    return switch (try sel.await()) {
+        .value =&gt; |v| try v,
+        .timeout =&gt; error.Timeout,
+    };
+}</code></pre>
+                </figure>
+                <p>We use <code>concurrent</code>, not <code>async</code>: a deadline that might run inline <em>after</em> the work is not a deadline. <code>cancelDiscard</code> in the <code>defer</code> cancels whichever task is still running and waits for it. The test checks that a 10 s lookup with a 20 ms limit returns in well under a second. For single operations, also look at <code>io.operateTimeout</code> and the <code>timeout</code> field of <code>IpAddress.ConnectOptions</code>.</p>
+              </div>
+            </details>
+          </div>
+
+          <h3>Exercise 2: predict the deadlock</h3>
+          <p>In <code>p7_async_main.zig</code>, change <code>io.concurrent(upstream, ...)</code> to <code>io.async(upstream, ...)</code> and run the program with <code>var st: Io.Threaded = .init_single_threaded; const io = st.io();</code> instead of <code>init.io</code>. What happens, and why does the original version fail <em>loudly</em> instead?</p>
+
+          <div class="hint-stack">
+            <details class="hint" data-tier="3">
+              <summary>Answer</summary>
+              <div class="hint__body">
+                <p>With <code>init_single_threaded</code>, <code>async_limit</code> is <code>.nothing</code>, so <code>io.async(upstream, ...)</code> calls <code>upstream</code> <strong>inline</strong>. <code>upstream</code> blocks in <code>server.accept</code>, waiting for a client, but the client (<code>fetch</code>) is only started after <code>async</code> returns, which never happens. The program hangs. The original code asks for <code>io.concurrent</code>, which <code>init_single_threaded</code> cannot provide, so <code>try io.concurrent(...)</code> returns <code>error.ConcurrencyUnavailable</code> straight away and <code>main</code> exits with that error. The rule: <strong>if correctness needs overlap, say so with <code>concurrent</code></strong>, and you get an error instead of a hang.</p>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section section--hints" id="pitfalls">
+          <h2>Pitfalls</h2>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Forgetting to await or cancel a future.</strong> A <code>Future</code> holds backend resources (on <code>Threaded</code>, a heap-allocated closure, and possibly a thread that is still running). Dropping it on the floor leaks them, and the task may still be writing into memory you are about to free. Pair every <code>io.async</code>/<code>io.concurrent</code> with <code>defer _ = f.cancel(io) catch {};</code>, or with an explicit <code>await</code> on every path.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Futures are not thread-safe and must not move.</strong> <code>await</code> and <code>cancel</code> are "Idempotent. Not threadsafe." Await a future from the task that created it. The future also holds <code>result</code> inline, and the backend writes there, so do not copy a <code>Future</code> while it is pending.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Swallowing <code>error.Canceled</code>.</strong> Cancelation is delivered <em>once</em>. If you <code>catch {}</code> it and keep going, your task never learns that it was canceled, and the canceler waits until the task finishes on its own. Propagate it with <code>try</code>, or call <code>io.recancel()</code> after handling it.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Argument lifetimes.</strong> The <code>args</code> tuple is copied, but what its pointers point at is not. <code>io.async(f, .{ io, &amp;local_buf })</code> is fine only if <code>local_buf</code> outlives the task, that is, until you await. Returning from the function that owns <code>local_buf</code> first is a use-after-free.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Expecting <code>async</code> to be parallel.</strong> On a 2-core machine <code>async_limit</code> is 1, so the second simultaneous <code>io.async</code> runs inline. If your timing test assumes everything overlaps, it will be flaky on CI. Use <code>concurrent</code> when you <em>measure</em> or <em>depend on</em> overlap.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Reaching for <code>Io.Evented</code> or <code>Io.Uring</code> in 0.16.0.</strong> As shown above, they do not compile or have stubbed networking. And in Project 1, <code>std.os.linux.IoUring</code> is off limits anyway: you are building it.</p>
+          </aside>
+        </section>
+
+        <section class="section section--reading" id="further-reading">
+          <h2>Further reading</h2>
+          <ul class="reading-list">
+            <li><strong>Source, 0.16.0</strong> (<code>zig env</code> prints <code>std_dir</code>; on Homebrew it is <code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/</code>):
+              <ul>
+                <li><code>Io.zig</code>: <code>VTable</code> (line 51), <code>Batch</code> (474), <code>Cancelable</code> (704), <code>Future</code> (1176), <code>Group</code> (1218), <code>recancel</code>/<code>CancelProtection</code>/<code>checkCancel</code> (1310 to 1356), <code>Select</code> (1367), <code>Queue</code> (2184), <code>async</code> (2326), <code>concurrent</code> (2365), <code>sleep</code> (2397).</li>
+                <li><code>Io/Threaded.zig</code>: <code>InitOptions</code> (1573), <code>init</code> (1607), <code>init_single_threaded</code> (1674), <code>async</code> (2074), <code>concurrent</code> (2130).</li>
+                <li><code>Io/Uring.zig</code>: <code>Thread.enqueue</code> (128), <code>Fiber</code> (149), <code>io()</code> vtable (664), <code>init</code> (814), <code>Completion.Userdata</code> (1093), <code>idle</code> (1147), <code>sleep</code> (4849).</li>
+                <li><code>Io/fiber.zig</code>: <code>supported</code> and <code>contextSwitch</code>.</li>
+                <li><code>Io/Kqueue.zig</code>, <code>Io/Dispatch.zig</code>: the other evented backends.</li>
+                <li><code>Io/net.zig</code>: <code>IpAddress.listen</code>/<code>connect</code>, <code>Server.accept</code>, <code>Stream.reader</code>/<code>writer</code>.</li>
+                <li><code>os/linux/IoUring.zig</code>: <code>init_params</code>, <code>SubmissionQueue.init</code>, <code>get_sqe</code>, <code>flush_sq</code>, <code>submit_and_wait</code>, <code>copy_cqes</code>.</li>
+                <li><code>start.zig</code>: <code>callMain</code>, where juicy main builds <code>init.io</code>.</li>
+              </ul>
+            </li>
+            <li>Loris Cro, <em>Zig's New Async I/O</em> (kristoff.it blog, 2025): the design rationale, including the asynchrony vs concurrency distinction.</li>
+            <li>Loris Cro, <em>What is Zig's "Colorblind" Async/Await?</em> (kristoff.it blog, 2020): the <em>old</em> keyword-based design, useful for contrast.</li>
+            <li>Bob Nystrom, <em>What Color is Your Function?</em> (journal.stuffwithstuff.com, 2015).</li>
+            <li>The Zig 0.16.0 release notes (<a href="https://ziglang.org/download/0.16.0/release-notes.html" target="_blank" rel="noopener">ziglang.org/download/0.16.0/release-notes.html</a>), for the std.Io and juicy main sections.</li>
+            <li><code>man 2 io_uring_enter</code>, <code>man 3 io_uring_prep_cancel</code>: the kernel side of cancelation, which is coming in Project 2.</li>
+          </ul>
+        </section>
+
+        <div class="checkpoint-card">
+          <p class="checkpoint-card__label">Finished reading?</p>
+          <div class="checkpoint-card__actions">
+            <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark primer read</button>
+            <small>Marks this primer done on this device.</small>
+          </div>
+        </div>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Primer navigation">
+        <a class="stage-nav__link stage-nav__link--prev" href="p6-allocators.html">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">P6 · Allocators</span>
+        </a>
+        <a class="stage-nav__link stage-nav__link--next" href="p8-packed-bits.html">
+          <span class="stage-nav__dir">Next →</span>
+          <span class="stage-nav__title">P8 · Packed structs &amp; bits</span>
+        </a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="../index.html">Course home</a></p>
+  </footer>
+</body>
+</html>

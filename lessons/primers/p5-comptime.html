@@ -1,0 +1,778 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>P5 · comptime &amp; generics — Proxy Quest</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/lesson.js" defer></script>
+</head>
+<body data-stage="primers/p5">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="../index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="../index.html">Zig Primers</a></li>
+          <li aria-current="page">P5</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Course stages">
+      <nav aria-label="Zig primers">
+        <p class="sidebar__title">ZIG PRIMERS</p>
+        <ol class="stage-list">
+          <li class="stage-item" data-stage="primers/p1"><a href="p1-interfaces.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P1</span><span class="stage-name">Interfaces</span></a></li>
+          <li class="stage-item" data-stage="primers/p2"><a href="p2-errors.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P2</span><span class="stage-name">Errors in depth</span></a></li>
+          <li class="stage-item" data-stage="primers/p3"><a href="p3-pointers-layout.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P3</span><span class="stage-name">Pointers &amp; layout</span></a></li>
+          <li class="stage-item" data-stage="primers/p4"><a href="p4-atomics.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P4</span><span class="stage-name">Atomics &amp; memory model</span></a></li>
+          <li class="stage-item is-current" data-stage="primers/p5"><a href="p5-comptime.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P5</span><span class="stage-name">comptime &amp; generics</span></a></li>
+          <li class="stage-item" data-stage="primers/p6"><a href="p6-allocators.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P6</span><span class="stage-name">Allocators</span></a></li>
+          <li class="stage-item" data-stage="primers/p7"><a href="p7-async-io.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P7</span><span class="stage-name">Async I/O (std.Io)</span></a></li>
+          <li class="stage-item" data-stage="primers/p8"><a href="p8-packed-bits.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P8</span><span class="stage-name">Packed structs &amp; bits</span></a></li>
+        </ol>
+        <p><a href="../01-xray/00-zig-catchup.html">← Back to Project 1 · X-Ray</a></p>
+        <p><a href="../index.html">Course home</a></p>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">PRIMER P5</p>
+          <h1>comptime &amp; generics</h1>
+          <p class="lead">Zig has no generics syntax, no macros, no templates, and no trait system. It has one idea: <strong>the compiler can run ordinary Zig code</strong>, and at compile time <strong>types are values</strong>. Generics, reflection, code generation, and good API errors all follow from that.</p>
+          <p class="lesson-meta"><span>Zig Primers · P5</span><span class="meta-time">~22 min</span></p>
+          <ul class="chips">
+            <li class="chip">comptime parameters</li>
+            <li class="chip">functions returning type</li>
+            <li class="chip">anytype</li>
+            <li class="chip">@typeInfo and type builtins</li>
+            <li class="chip">inline for / inline else</li>
+            <li class="chip">@compileError</li>
+          </ul>
+          <p class="lesson-meta"><span>Used in:</span>
+            <a href="../01-xray/01-hello-ring-fd.html">Stage 01 · Hello, ring fd</a>,
+            <a href="../01-xray/03-first-light-nop.html">Stage 03 · First light: NOP</a>,
+            <a href="../01-xray/05-real-io-files-nvme.html">Stage 05 · Real I/O: files &amp; NVMe</a>,
+            <a href="../01-xray/06-echo-on-the-ring.html">Stage 06 · Echo on the ring</a>,
+            <a href="../01-xray/08-xray-vision.html">Stage 08 · X-Ray vision</a>
+          </p>
+        </header>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+        <p>You will lean on this a lot in Project 1. Your <code>prep*</code> helpers in <code>ops.zig</code> fill a 64-byte <code>io_uring_sqe</code>, an <code>extern struct</code> the compiler knows down to the bit. Stage 08's X-ray turns opcodes into names with <code>std.enums.tagName</code>, which is a few lines of <code>@typeInfo</code>. And <code>std.Io.async</code> (see the std.Io primer) is a generic function that type-erases itself into a vtable call. This primer gives you the tools to read all of that and to write your own.</p>
+
+        <section class="section section--goal" id="tldr">
+          <h2>TL;DR</h2>
+          <ul>
+            <li>A <code>comptime</code> parameter must be known at compile time. A function whose parameters are types or comptime values and that <strong>returns <code>type</code></strong> is a generic: <code>Ring(u64, 256)</code> is a brand-new struct type, memoised per argument set.</li>
+            <li><code>anytype</code> is "infer the type at each call site". Inspect it with <code>@TypeOf</code> and <code>@typeInfo</code>, and reject bad types early with <code>@compileError</code>.</li>
+            <li><code>@typeInfo(T)</code> turns a type into data you can loop over at compile time (fields, enum tags, function params). In 0.16 the old catch-all <code>@Type</code> is <strong>gone</strong>. Build types with <code>@Struct</code>, <code>@Enum</code>, <code>@Union</code>, <code>@Int</code>, <code>@Pointer</code>, <code>@Fn</code>, <code>@Tuple</code>, <code>@EnumLiteral</code>.</li>
+            <li><code>inline for</code> unrolls a loop over comptime-known items. <code>inline else</code> stamps out one switch prong per tag, with the tag comptime-known inside. Together they are the bridge from a runtime value to comptime code.</li>
+            <li>Every distinct instantiation is more machine code and more compile time. Keep the generic shell thin and push the bulk into non-generic functions.</li>
+          </ul>
+        </section>
+
+        <section class="section section--concept" id="comptime-parameters-and-functions-that-return-types">
+          <h2>Comptime parameters, and functions that return types</h2>
+          <p>Start with the shape you will see everywhere in std:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p5_comptime_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p5_comptime_test.zig (excerpt)
+pub fn Ring(comptime T: type, comptime capacity: u32) type {
+    if (capacity == 0 or !std.math.isPowerOfTwo(capacity))
+        @compileError(std.fmt.comptimePrint(
+            "Ring capacity must be a power of two, got {d} (try {d})",
+            .{ capacity, std.math.ceilPowerOfTwoAssert(u32, @max(capacity, 1)) },
+        ));
+    return struct {
+        const Self = @This();
+        pub const mask = capacity - 1; // comptime-known: folds into an AND
+
+        items: [capacity]T = undefined,
+        head: u32 = 0, // free-running: never wrapped by hand
+        tail: u32 = 0,
+
+        pub fn len(self: *const Self) u32 {
+            return self.tail -% self.head;
+        }
+        pub fn push(self: *Self, item: T) error{Full}!void {
+            if (self.len() == capacity) return error.Full;
+            self.items[self.tail &amp; mask] = item;
+            self.tail +%= 1;
+        }
+        pub fn pop(self: *Self) ?T {
+            if (self.len() == 0) return null;
+            defer self.head +%= 1;
+            return self.items[self.head &amp; mask];
+        }
+    };
+}</code></pre>
+          </figure>
+
+          <p>Read it as a function that runs inside the compiler:</p>
+
+          <ol>
+            <li>The body runs <strong>at compile time</strong>, once per distinct <code>(T, capacity)</code>.</li>
+            <li>The <code>if</code> at the top is ordinary code. Since <code>capacity</code> is comptime-known, the check costs nothing at runtime, and a bad value becomes a compile error.</li>
+            <li><code>return struct { ... }</code> returns an <em>anonymous struct type</em>. <code>T</code> and <code>capacity</code> are captured into it: <code>[capacity]T</code> is an array type, and <code>mask</code> is a constant.</li>
+            <li><code>@This()</code> names "the struct I am inside", since the struct has no name of its own.</li>
+          </ol>
+
+          <p>Free-running <code>u32</code> indices that are masked on use are exactly how the io_uring SQ and CQ work (stage 03). This toy <code>Ring</code> is a userspace cousin of the rings you will map.</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p5_comptime_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p5_comptime_test.zig (excerpt)
+test "Ring(T, N) is a brand-new type per (T, N)" {
+    var r: Ring(u64, 4) = .{};
+    for (0..4) |i| try r.push(i);
+    try testing.expectError(error.Full, r.push(99));
+    try testing.expectEqual(@as(?u64, 0), r.pop());
+    try r.push(4); // wraps around the array, indices keep counting
+    try testing.expectEqual(@as(u32, 4), r.len());
+
+    // Same arguments, same type (memoised). Different arguments, different type.
+    try testing.expect(Ring(u64, 4) == Ring(u64, 4));
+    try testing.expect(Ring(u64, 4) != Ring(u64, 8));
+    try testing.expectEqual(@as(u32, 7), Ring(u8, 8).mask);
+}</code></pre>
+          </figure>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><code>Ring(u64, 4) == Ring(u64, 4)</code> is true because comptime calls are <strong>memoised</strong>: the same arguments give back the <em>same</em> type, not a structurally equal copy. That is why <code>std.ArrayList(u8)</code> written in two different files is one type, and why you can compare types with <code>==</code>.</p>
+          </aside>
+
+          <p>Comptime parameters are not limited to <code>type</code>. Any value works, including slices of values, as long as it is known at compile time. Here is a histogram whose bucket bounds are part of its type and are validated by the compiler:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p5_comptime_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p5_comptime_test.zig (excerpt)
+pub fn Histogram(comptime bounds: []const u64) type {
+    comptime {
+        if (bounds.len == 0) @compileError("Histogram needs at least one bound");
+        for (bounds[1..], 1..) |b, i| if (b &lt;= bounds[i - 1])
+            @compileError(std.fmt.comptimePrint(
+                "Histogram bounds must be strictly increasing: bounds[{d}]={d} &lt;= bounds[{d}]={d}",
+                .{ i, b, i - 1, bounds[i - 1] },
+            ));
+    }
+    return struct {
+        const Self = @This();
+        /// one bucket per bound, plus an overflow bucket
+        counts: [bounds.len + 1]u64 = @splat(0),
+
+        pub fn record(self: *Self, v: u64) void {
+            // `inline for` unrolls: each comparison is against a constant.
+            inline for (bounds, 0..) |b, i| {
+                if (v &lt;= b) {
+                    self.counts[i] += 1;
+                    return;
+                }
+            }
+            self.counts[bounds.len] += 1;
+        }
+    };
+}
+
+test "Histogram(bounds)" {
+    const LatencyNs = Histogram(&amp;.{ 1_000, 10_000, 100_000 });
+    var h: LatencyNs = .{};
+    for ([_]u64{ 5, 999, 1_000, 1_001, 50_000, 7_000_000 }) |v| h.record(v);
+    try testing.expectEqualSlices(u64, &amp;.{ 3, 1, 1, 1 }, &amp;h.counts);
+}</code></pre>
+          </figure>
+
+          <p>(Stage 08's real <code>Histogram</code> uses power-of-two buckets and <code>@clz</code> instead. See the bits primer. Same idea, different bucket function.)</p>
+        </section>
+
+        <section class="section section--concept" id="comptime-known-versus-runtime-known">
+          <h2>Comptime-known versus runtime-known</h2>
+          <p>Every value in Zig is either <strong>comptime-known</strong> (the compiler has the actual value) or <strong>runtime-known</strong> (only its type is known). Literals, <code>const</code>s initialised from comptime-known expressions, types, and <code>comptime</code> parameters are comptime-known. <code>var</code>s and function parameters that are not <code>comptime</code> are runtime-known.</p>
+
+          <p>Try passing a runtime value where a comptime one is needed, and you get a precise error:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p5_error_runtime_arg.zig (SUPPOSED to fail)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p5_error_runtime_arg.zig (SUPPOSED to fail)
+const p5 = @import("p5_comptime_test.zig");
+
+test "runtime capacity" {
+    var n: u32 = 8;
+    _ = &amp;n;
+    const r: p5.Ring(u8, n) = .{};
+    _ = r;
+}</code></pre>
+          </figure>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">output</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">p5_error_runtime_arg.zig:8:26: error: unable to resolve comptime value
+p5_error_runtime_arg.zig:8:26: note: argument to comptime parameter must be comptime-known
+p5_comptime_test.zig:13:31: note: parameter declared comptime here</code></pre>
+          </figure>
+
+          <p>The same function can run either way. The <code>comptime</code> keyword in front of an expression forces compile-time evaluation:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p5_comptime_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p5_comptime_test.zig (excerpt)
+fn fib(n: u32) u64 {
+    return if (n &lt; 2) n else fib(n - 1) + fib(n - 2);
+}
+
+test "the same function, at comptime and at runtime" {
+    // fib(20) makes ~22k calls; recursion counts against the comptime branch
+    // budget (default 1000), so raise it for this one block.
+    const at_compile_time = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        break :blk fib(20); // evaluated by the compiler
+    };
+    var n: u32 = 20;
+    _ = &amp;n; // `n` is a runtime var now
+    const at_run_time = fib(n); // evaluated by the CPU
+    try testing.expectEqual(at_compile_time, at_run_time);
+
+    // Big comptime loops need budget too.
+    const squares = comptime blk: {
+        @setEvalBranchQuota(5000);
+        var t: [2000]u32 = undefined;
+        for (&amp;t, 0..) |*x, i| x.* = @intCast(i * i);
+        break :blk t;
+    };
+    try testing.expectEqual(@as(u32, 1999 * 1999), squares[1999]);
+}</code></pre>
+          </figure>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p>Without the <code>@setEvalBranchQuota</code>, <code>comptime fib(20)</code> fails with <code>error: evaluation exceeded 1000 backwards branches</code> and the hint <code>use @setEvalBranchQuota() to raise the branch limit from 1000</code>. The quota exists so that an infinite comptime loop becomes an error instead of a hung compiler.</p>
+          </aside>
+
+          <p>Some types are <strong>comptime-only</strong>: <code>type</code>, <code>comptime_int</code>, <code>comptime_float</code>, the <code>std.builtin.Type</code> structs that <code>@typeInfo</code> returns, and any struct containing one of them. Values of these types cannot exist at runtime. That is why this fails:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p5_error_plain_for.zig (SUPPOSED to fail)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p5_error_plain_for.zig (SUPPOSED to fail)
+const std = @import("std");
+
+test "plain for over fields" {
+    const S = struct { a: u8 = 1, b: u16 = 2 };
+    const s: S = .{};
+    var total: u32 = 0;
+    for (std.meta.fields(S)) |f| total += @field(s, f.name); // plain `for`
+    _ = &amp;total;
+}</code></pre>
+          </figure>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">output</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">p5_error_plain_for.zig:9:25: error: values of type 'builtin.Type.StructField' must be comptime-known, but index value is runtime-known
+.../std/builtin.zig:666:15: note: struct requires comptime because of this field
+.../std/builtin.zig:666:15: note: types are not available at runtime</code></pre>
+          </figure>
+
+          <p>A plain <code>for</code> produces a runtime loop with a runtime index, and a runtime index cannot pick out a comptime-only value. The fix is <code>inline for</code>, which comes next.</p>
+        </section>
+
+        <section class="section section--concept" id="inline-for-and-inline-else-crossing-from-runtime-to-comptime">
+          <h2><code>inline for</code> and <code>inline else</code>: crossing from runtime to comptime</h2>
+          <p><code>inline for</code> unrolls the loop at compile time. Each iteration is its own copy of the body, with the loop variable comptime-known. Use it whenever you iterate over types, fields, or anything else comptime-only.</p>
+
+          <p><code>inline else</code> is its sibling for <code>switch</code>. It generates one prong per remaining tag of an enum or tagged union, and inside each prong <strong>the tag is comptime-known</strong>. This is <em>the</em> tool for turning a runtime choice into a call to a comptime-specialised function.</p>
+
+          <p>Here is the pattern for typed SQE prep helpers:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p5_comptime_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p5_comptime_test.zig (excerpt)
+/// The argument struct for each opcode we support. Anything else is a
+/// compile error that names the opcode, instead of a silently wrong SQE.
+pub fn Args(comptime op: IORING_OP) type {
+    return switch (op) {
+        .NOP => struct {},
+        .READ => struct { fd: linux.fd_t, buf: []u8, offset: u64 },
+        .WRITE => struct { fd: linux.fd_t, buf: []const u8, offset: u64 },
+        .FSYNC => struct { fd: linux.fd_t, datasync: bool = false },
+        else => @compileError("prep: no typed arguments for IORING_OP." ++ @tagName(op) ++
+            " yet; add a case to Args()"),
+    };
+}
+
+fn prep(sqe: *Sqe, comptime op: IORING_OP, args: Args(op), user_data: u64) void {
+    sqe.* = std.mem.zeroes(Sqe);
+    sqe.opcode = op;
+    sqe.user_data = user_data;
+    switch (op) { // `op` is comptime-known, so only one branch is even compiled
+        .NOP => {},
+        .READ, .WRITE => {
+            sqe.fd = args.fd;
+            sqe.addr = @intFromPtr(args.buf.ptr);
+            sqe.len = @intCast(args.buf.len);
+            sqe.off = args.offset;
+        },
+        .FSYNC => {
+            sqe.fd = args.fd;
+            sqe.rw_flags = if (args.datasync) linux.IORING_FSYNC_DATASYNC else 0;
+        },
+        else => comptime unreachable,
+    }
+}</code></pre>
+          </figure>
+
+          <p>Look at the parameter list: <code>args: Args(op)</code>. The <em>type</em> of the third parameter depends on the <em>value</em> of the second. Write <code>prep(&amp;sqe, .READ, .{ .fd = 5, .buf = &amp;buf, .offset = 8192 }, 42)</code> and the anonymous struct literal is checked against <code>Args(.READ)</code>. Forget <code>.offset</code>, misspell <code>.fd</code>, or pass a <code>[]const u8</code> where a <code>[]u8</code> is needed, and it is a compile error at the call site.</p>
+
+          <p>Now the runtime side. Say you have a list of operations decided at runtime:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p5_comptime_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p5_comptime_test.zig (excerpt)
+/// A runtime-chosen operation. Field names match IORING_OP tag names on
+/// purpose, so `inline else` can map tag -&gt; opcode with @field.
+const Op = union(enum) {
+    NOP: Args(.NOP),
+    READ: Args(.READ),
+    WRITE: Args(.WRITE),
+    FSYNC: Args(.FSYNC),
+};
+
+fn prepAny(sqe: *Sqe, op: Op, user_data: u64) void {
+    switch (op) {
+        // One prong is stamped out per tag; inside it, `tag` is comptime-known.
+        inline else =&gt; |args, tag| prep(sqe, @field(IORING_OP, @tagName(tag)), args, user_data),
+    }
+}</code></pre>
+          </figure>
+
+          <p><code>inline else =&gt; |args, tag|</code> expands to four prongs. In the <code>.WRITE</code> prong, <code>args</code> has type <code>Args(.WRITE)</code> and <code>tag</code> is the comptime value <code>.WRITE</code>. <code>@tagName(tag)</code> is the comptime string <code>"WRITE"</code>, and <code>@field(IORING_OP, "WRITE")</code> is <code>IORING_OP.WRITE</code>. So each prong calls a fully specialised <code>prep</code>.</p>
+
+          <pre class="diagram"> runtime value          inline else expands to              comptime-specialised calls
+ ─────────────          ──────────────────────              ──────────────────────────
+                        switch (op) {
+ op: Op ──────────────▶   .NOP   =&gt; |a| prep(sqe, .NOP,   a, ud), ──▶ prep__NOP
+ (tag known only          .READ  =&gt; |a| prep(sqe, .READ,  a, ud), ──▶ prep__READ
+  at runtime)             .WRITE =&gt; |a| prep(sqe, .WRITE, a, ud), ──▶ prep__WRITE
+                          .FSYNC =&gt; |a| prep(sqe, .FSYNC, a, ud), ──▶ prep__FSYNC
+                        }</pre>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p>In Project 1 you write <code>prepRead</code>, <code>prepRecv</code> and friends as separate plain functions, because the tests call them by name. That is the right call: the field map per opcode is the lesson, and a generic dispatcher would hide it. The pattern above is what you reach for <em>later</em>, when you have twenty opcodes and want the compiler to catch "you passed recv args to a send".</p>
+          </aside>
+        </section>
+
+        <section class="section section--concept" id="anytype-duck-typing-checked-per-call">
+          <h2><code>anytype</code>: duck typing, checked per call</h2>
+          <p><code>anytype</code> parameters take their type from the argument at each call site. The function is instantiated once per distinct argument type, just like a function with a <code>comptime T: type</code> parameter.</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p5_comptime_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p5_comptime_test.zig (excerpt)
+/// Sums every field of a tuple or struct, whatever their integer types.
+fn sumFields(x: anytype) u64 {
+    const T = @TypeOf(x);
+    const info = @typeInfo(T);
+    if (info != .@"struct") @compileError("sumFields expects a struct or tuple, got " ++ @typeName(T));
+    var total: u64 = 0;
+    inline for (info.@"struct".fields) |f| total += @field(x, f.name);
+    return total;
+}
+
+/// Anything with a `writeAll(bytes) !void` method will do.
+fn greet(sink: anytype, name: []const u8) !void {
+    try sink.writeAll("hello, ");
+    try sink.writeAll(name);
+}
+
+test "anytype" {
+    try testing.expectEqual(@as(u64, 6), sumFields(.{ @as(u8, 1), @as(u16, 2), @as(u32, 3) }));
+    try testing.expectEqual(@as(u64, 30), sumFields(struct { a: u8 = 10, b: u64 = 20 }{}));
+
+    var buf: [32]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&amp;buf);
+    try greet(&amp;w, "ring");
+    try testing.expectEqualStrings("hello, ring", w.buffered());
+}</code></pre>
+          </figure>
+
+          <p>When to use which:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>Use</th><th>When</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>comptime T: type</code></td><td>The type is the point of the API (<code>ArrayList(T)</code>, <code>alignedAlloc(u8, ...)</code>) or you need it in the signature.</td></tr>
+                <tr><td><code>anytype</code></td><td>The caller should not have to spell the type (<code>std.debug.print</code>'s args tuple, <code>Allocator.free(memory: anytype)</code>).</td></tr>
+                <tr><td>A concrete interface (<code>*std.Io.Writer</code>, <code>Allocator</code>, <code>Io</code>)</td><td>Many types should share <strong>one</strong> compiled function. This is runtime polymorphism via a vtable.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p>Zig 0.15 moved <code>std.Io.Writer</code> <em>away</em> from <code>anytype</code> writers to a concrete struct with a vtable and a buffer. Generic writers meant every function that printed was compiled once per writer type. A concrete interface compiles once. Keep that trade-off in mind when you reach for <code>anytype</code>.</p>
+          </aside>
+        </section>
+
+        <section class="section section--concept" id="reflection-with-typeinfo">
+          <h2>Reflection with <code>@typeInfo</code></h2>
+          <p><code>@typeInfo(T)</code> returns a <code>std.builtin.Type</code>, a tagged union with one variant per kind of type (<code>.int</code>, <code>.@"struct"</code>, <code>.@"enum"</code>, <code>.pointer</code>, <code>.@"fn"</code>, ...). Each variant carries the details. Keywords are quoted (<code>.@"struct"</code>, <code>.@"enum"</code>, <code>.@"union"</code>, <code>.@"fn"</code>) because they are keywords.</p>
+
+          <h3>An opcode-name table</h3>
+          <p>Stage 08 prints one row per opcode with its name. Here is how to build a 256-entry name table at compile time from the <code>IORING_OP</code> enum, which is a non-exhaustive <code>enum(u8)</code>:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p5_comptime_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p5_comptime_test.zig (excerpt)
+/// 256 entries, one per possible u8 opcode, filled at compile time.
+const op_names: [256][]const u8 = blk: {
+    var names: [256][]const u8 = @splat("?");
+    for (@typeInfo(IORING_OP).@"enum".fields) |f| names[f.value] = f.name;
+    break :blk names;
+};
+
+fn opName(op: IORING_OP) []const u8 {
+    return op_names[@intFromEnum(op)]; // a runtime array index: no switch, no search
+}
+
+test "opcode name table" {
+    try testing.expectEqualStrings("READ", opName(.READ));
+    try testing.expectEqualStrings("URING_CMD", opName(.URING_CMD));
+    try testing.expectEqualStrings("?", opName(@enumFromInt(250))); // non-exhaustive enum
+    // std.enums.tagName does the same job, returning null for unnamed values.
+    try testing.expectEqual(@as(?[:0]const u8, null), std.enums.tagName(IORING_OP, @enumFromInt(250)));
+}</code></pre>
+          </figure>
+
+          <p>Note that this is a plain <code>for</code>, not <code>inline for</code>. A container-level <code>const</code> initialiser is <em>already</em> evaluated at compile time, so the whole block is comptime code, and <code>f</code> is comptime-known in every iteration. The result, a <code>[256][]const u8</code> of string pointers, is runtime-friendly data that ends up in the binary's read-only section.</p>
+
+          <h3>A struct printer</h3>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p5_comptime_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p5_comptime_test.zig (excerpt)
+/// Prints `name=value` for every field of any struct. Enums print their tag.
+fn dumpStruct(w: *std.Io.Writer, value: anytype) !void {
+    const T = @TypeOf(value);
+    try w.print("{s}{{", .{@typeName(T)});
+    inline for (@typeInfo(T).@"struct".fields, 0..) |f, i| {
+        if (i != 0) try w.writeAll(" ");
+        const v = @field(value, f.name);
+        switch (@typeInfo(f.type)) {
+            .@"enum" =&gt; try w.print("{s}={s}", .{ f.name, std.enums.tagName(f.type, v) orelse "?" }),
+            .int =&gt; try w.print("{s}={d}", .{ f.name, v }),
+            else =&gt; try w.print("{s}=&lt;{s}&gt;", .{ f.name, @typeName(f.type) }),
+        }
+    }
+    try w.writeAll("}");
+}</code></pre>
+          </figure>
+
+          <p>Fed a zeroed SQE with <code>opcode = .READ, fd = 3, len = 4096, user_data = 0x0702</code>, it prints:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">output</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">os.linux.io_uring_sqe.io_uring_sqe{opcode=READ flags=0 ioprio=0 fd=3 off=0 addr=0 len=4096 rw_flags=0 user_data=1794 buf_index=0 personality=0 splice_fd_in=0 addr3=0 resv=0}</code></pre>
+          </figure>
+
+          <p>Here <code>inline for</code> is required: <code>value</code> is runtime-known, so the loop body has to be stamped out once per field. Note the <code>switch (@typeInfo(f.type))</code>: since <code>f.type</code> is comptime-known, the switch is resolved at compile time and only the matching prong is compiled for each field. A debug dump like this is a great stage 03 companion: dump the SQE you just prepared and compare it with <code>man io_uring_enter</code>.</p>
+
+          <h3>Building types: <code>@Struct</code> and friends (new in 0.16)</h3>
+          <p>If you knew <code>@Type(.{ .@"struct" = ... })</code> from 0.14, it is gone. In 0.16:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">output</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">error: invalid builtin function: '@Type'</code></pre>
+          </figure>
+
+          <p>Its replacements are dedicated builtins, each with a direct signature: <code>@Int</code>, <code>@Struct</code>, <code>@Union</code>, <code>@Enum</code>, <code>@Pointer</code>, <code>@Fn</code>, <code>@Tuple</code>, and <code>@EnumLiteral</code>. (Arrays, optionals and error sets just use normal syntax: <code>[n]T</code>, <code>?T</code>, <code>error{...}</code>.) Here is a struct with one counter per enum tag. It is the same trick <code>std.enums.EnumFieldStruct</code> uses:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p5_comptime_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p5_comptime_test.zig (excerpt)
+/// One `u64` counter per tag of enum `E`, all defaulting to 0.
+fn Counters(comptime E: type) type {
+    const fields = @typeInfo(E).@"enum".fields;
+    var names: [fields.len][]const u8 = undefined;
+    for (fields, &amp;names) |f, *n| n.* = f.name;
+    const zero: u64 = 0;
+    return @Struct(.auto, null, &amp;names, &amp;@splat(u64), &amp;@splat(.{ .default_value_ptr = &amp;zero }));
+}
+
+test "@Struct: a struct with one field per enum tag" {
+    const Phase = enum { accept, connect, stream, close };
+    var c: Counters(Phase) = .{};
+    c.connect += 2;
+    @field(c, "close") += 1; // field access by comptime-known name
+    try testing.expectEqual(@as(u64, 2), c.connect);
+    try testing.expectEqual(@as(u64, 0), c.accept);
+    try testing.expectEqual(4, @typeInfo(Counters(Phase)).@"struct".fields.len);
+}</code></pre>
+          </figure>
+
+          <p><code>@Struct(layout, backing_integer, field_names, field_types, field_attributes)</code> takes parallel arrays. <code>@splat</code> fills an array with copies of one value. The attributes type is <code>std.builtin.Type.StructField.Attributes</code> (<code>@"comptime"</code>, <code>@"align"</code>, <code>default_value_ptr</code>). The signatures of the others, as used in std: <code>@Int(.unsigned, 7)</code>, <code>@Enum(TagInt, .exhaustive, names, values)</code>, and <code>@Union(layout, tag_type, names, types, attrs)</code>.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p><code>@typeInfo</code> still exists and is unchanged in spirit. Only the <em>construction</em> side (<code>@Type</code>) was split up.</p>
+          </aside>
+        </section>
+
+        <section class="section section--concept" id="compileerror-errors-that-explain-themselves">
+          <h2><code>@compileError</code>: errors that explain themselves</h2>
+          <p>A generic that fails deep inside its body produces a wall of notes pointing at std internals. A generic that checks its inputs up front, with <code>@compileError</code>, produces one line that tells the user what to do. <code>examples/p5_compile_errors.zig</code> deliberately misuses all three of our generics:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p5_compile_errors.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p5_compile_errors.zig
+// p5_compile_errors.zig: this file is SUPPOSED to fail to compile.
+// Run: zig test p5_compile_errors.zig   and read the error messages.
+const p5 = @import("p5_comptime_test.zig");
+
+test "bad ring capacity" {
+    _ = p5.Ring(u8, 6){};
+}
+
+test "unsorted histogram bounds" {
+    _ = p5.Histogram(&amp;.{ 10, 100, 50 }){};
+}
+
+test "an opcode prep() does not know" {
+    _ = p5.Args(.ACCEPT);
+}</code></pre>
+          </figure>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">output</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">p5_comptime_test.zig:15:9: error: Ring capacity must be a power of two, got 6 (try 8)
+p5_comptime_test.zig:65:13: error: Histogram bounds must be strictly increasing: bounds[2]=50 &lt;= bounds[1]=100
+p5_comptime_test.zig:212:17: error: prep: no typed arguments for IORING_OP.ACCEPT yet; add a case to Args()</code></pre>
+          </figure>
+
+          <p>Tips for writing good ones:</p>
+
+          <ul>
+            <li>Use <code>std.fmt.comptimePrint</code> to put the <em>actual</em> offending values in the message.</li>
+            <li><code>++</code> concatenates comptime strings, and <code>@typeName(T)</code> and <code>@tagName(x)</code> give you names.</li>
+            <li>Check at the top of the function, before anything else can fail in a confusing way.</li>
+            <li>Each error points at the line of the <code>@compileError</code>. The note chain under it ("called from here") leads back to the caller's line.</li>
+          </ul>
+        </section>
+
+        <section class="section section--concept" id="the-costs-code-size-and-compile-time">
+          <h2>The costs: code size and compile time</h2>
+          <p>Comptime is not free. It is paid by the compiler and the binary instead of the CPU at runtime.</p>
+
+          <ul>
+            <li><strong>Every distinct instantiation is a separate copy.</strong> <code>Ring(u64, 4)</code> and <code>Ring(u64, 8)</code> share no code. An <code>inline else</code> over a 60-tag enum stamps out 60 prongs. An <code>inline for</code> over 64 fields is 64 copies of the body. Fine for small bodies, painful for large ones.</li>
+            <li><strong>Every <code>anytype</code> call site with a new type is a new instantiation</strong>, recursively for everything it calls generically.</li>
+            <li><strong>Compile-time evaluation is interpreted.</strong> It is much slower than native code, and it is bounded by <code>@setEvalBranchQuota</code>. Large tables are fine (stage 08's name lookups, CRC tables). Simulating a ring at comptime is not.</li>
+          </ul>
+
+          <p>The fix, used all over std: <strong>a thin generic shell over a non-generic core.</strong> Look again at <code>std.Io.async</code>:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/zig/std/Io.zig (0.16.0, body of Io.async, trimmed)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/zig/std/Io.zig (0.16.0, body of Io.async, trimmed)
+const TypeErased = struct {
+    fn start(context: *const anyopaque, result: *anyopaque) void {
+        const args_casted: *const Args = @ptrCast(@alignCast(context));
+        const result_casted: *Result = @ptrCast(@alignCast(result));
+        result_casted.* = @call(.auto, function, args_casted.*);
+    }
+};
+future.any_future = io.vtable.async(io.userdata, @ptrCast(&amp;future.result), .of(Result),
+    @ptrCast(&amp;args), .of(Args), TypeErased.start);</code></pre>
+          </figure>
+
+          <p>Only the six-line <code>start</code> thunk is generic. The thread pool, the queueing, and the fibers all live behind <code>vtable.async</code> and take bytes plus alignments, so they are compiled exactly once. <code>Io.Queue(T)</code> does the same thing: it is a typed wrapper around a non-generic <code>TypeErasedQueue</code> that moves bytes.</p>
+
+          <pre class="diagram">   generic, per T (tiny)                  non-generic, compiled once (big)
+ ┌──────────────────────────┐            ┌──────────────────────────────────┐
+ │ Io.async(f, args)        │  bytes +   │ Threaded.async / Uring.async     │
+ │  - compute Result, Args  │ ─────────▶ │  - allocate closure              │
+ │  - TypeErased.start thunk│ alignments │  - queue on pool / make a fiber  │
+ └──────────────────────────┘ + fn ptr   └──────────────────────────────────┘</pre>
+        </section>
+
+        <section class="section section--task" id="try-it">
+          <h2>Try it</h2>
+
+          <h3>Exercise 1: a name table for any <code>enum(u8)</code></h3>
+          <p>Generalise <code>op_names</code> into <code>fn nameTable(comptime E: type) [256][]const u8</code> that works for any enum whose tag type is <code>u8</code>, such as <code>IORING_OP</code> or <code>IOSQE_BIT</code>, and produces a helpful <code>@compileError</code> for anything else.</p>
+
+          <div class="hint-stack">
+            <details class="hint" data-tier="3">
+              <summary>Answer</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p5_exercises_test.zig (excerpt)</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// examples/p5_exercises_test.zig (excerpt)
+fn nameTable(comptime E: type) [256][]const u8 {
+    const info = @typeInfo(E);
+    if (info != .@"enum" or info.@"enum".tag_type != u8)
+        @compileError("nameTable wants an enum(u8), got " ++ @typeName(E));
+    var names: [256][]const u8 = @splat("?");
+    for (info.@"enum".fields) |f| names[f.value] = f.name;
+    return names;
+}
+
+test "exercise 1: nameTable" {
+    const ops = comptime nameTable(std.os.linux.IORING_OP);
+    try testing.expectEqualStrings("SEND_ZC", ops[@intFromEnum(std.os.linux.IORING_OP.SEND_ZC)]);
+    const bits = comptime nameTable(std.os.linux.IOSQE_BIT);
+    try testing.expectEqualStrings("IO_LINK", bits[2]);
+}</code></pre>
+                </figure>
+                <p>The call sites use <code>comptime nameTable(...)</code>. Without it, the function would be called at runtime, which fails because <code>E: type</code> and the <code>@typeInfo</code> loop need comptime.</p>
+              </div>
+            </details>
+          </div>
+
+          <h3>Exercise 2: generated bucket bounds</h3>
+          <p>Typing <code>&amp;.{ 1_000, 10_000, 100_000, 1_000_000 }</code> by hand is error-prone. Write <code>fn geometric(comptime start: u64, comptime factor: u64, comptime n: usize) [n]u64</code> and use it to build a <code>Histogram</code>. Reject <code>factor &lt; 2</code> at compile time.</p>
+
+          <div class="hint-stack">
+            <details class="hint" data-tier="3">
+              <summary>Answer</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p5_exercises_test.zig (excerpt)</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// examples/p5_exercises_test.zig (excerpt)
+fn geometric(comptime start: u64, comptime factor: u64, comptime n: usize) [n]u64 {
+    if (factor &lt; 2) @compileError("factor must be &gt;= 2 or the bounds won't increase");
+    var out: [n]u64 = undefined;
+    var x = start;
+    for (&amp;out) |*b| {
+        b.* = x;
+        x *= factor;
+    }
+    return out;
+}
+
+test "exercise 2: Histogram over geometric bounds" {
+    const bounds = comptime geometric(1_000, 10, 4); // 1us, 10us, 100us, 1ms
+    try testing.expectEqualSlices(u64, &amp;.{ 1_000, 10_000, 100_000, 1_000_000 }, &amp;bounds);
+    var h: p5.Histogram(&amp;bounds) = .{};
+    h.record(5_000);
+    h.record(2_000_000);
+    try testing.expectEqual(@as(u64, 1), h.counts[1]);
+    try testing.expectEqual(@as(u64, 1), h.counts[4]);
+}</code></pre>
+                </figure>
+                <p>Note the return type <code>[n]u64</code>: a comptime parameter can appear in the return type. <code>Histogram</code> still validates the result, so even a buggy <code>geometric</code> cannot produce a silently broken histogram.</p>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section section--hints" id="pitfalls">
+          <h2>Pitfalls</h2>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Plain <code>for</code> over comptime-only data in a runtime function.</strong> Iterating <code>@typeInfo(T).@"struct".fields</code> with <code>for</code> inside a normal function gives "values of type 'builtin.Type.StructField' must be comptime-known". Use <code>inline for</code>. At container level (a <code>const x = blk: {...}</code> initialiser) a plain <code>for</code> is fine, because the whole thing is already comptime.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong><code>inline else</code> on a non-exhaustive enum.</strong> <code>IORING_OP</code> ends in <code>_</code>, so a <code>switch</code> on it must handle <code>_</code> as well. <code>inline else</code> cannot stamp out a prong for "every other number". Write explicit prongs for the tags you support plus <code>else</code>, or switch on your own exhaustive union as <code>prepAny</code> does.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Accidental instantiation explosions.</strong> <code>fn log(x: anytype)</code> called with 30 different struct types compiles 30 copies of <code>log</code> and of everything generic it calls. When compile times or binary size creep up, look for hot <code>anytype</code> paths and type-erase them (<code>*std.Io.Writer</code>, <code>[]const u8</code>, a vtable).</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong><code>@Type</code> tutorials are out of date.</strong> Most blog posts and Stack Overflow answers predate 0.16. Translate <code>@Type(.{ .int = .{ .signedness = .unsigned, .bits = n } })</code> to <code>@Int(.unsigned, n)</code>, and struct and enum construction to <code>@Struct</code> and <code>@Enum</code> with parallel arrays.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Lazy analysis hides errors.</strong> Zig only analyses functions that are referenced. A generic with a type error in its body (as opposed to a syntax error) compiles fine until somebody instantiates it. Give every generic at least one test that instantiates it, and use <code>comptime { _ = Foo(u8, 4); }</code> or <code>std.testing.refAllDecls</code> for library code.</p>
+          </aside>
+        </section>
+
+        <section class="section section--reading" id="further-reading">
+          <h2>Further reading</h2>
+          <ul class="reading-list">
+            <li>Zig language reference (0.16.0), sections <strong>comptime</strong>, <strong>Generic Data Structures</strong>, <strong>inline for</strong>, <strong>inline switch prongs</strong>, <strong>@typeInfo</strong>, <strong>@compileError</strong>, <strong>@setEvalBranchQuota</strong>, and the per-builtin entries for <strong>@Struct</strong>, <strong>@Enum</strong>, <strong>@Int</strong>, <strong>@Union</strong>.</li>
+            <li>Source, 0.16.0:
+              <ul>
+                <li><code>std/builtin.zig</code>: <code>Type</code> and its variants, including <code>StructField.Attributes</code>.</li>
+                <li><code>std/enums.zig</code>: <code>tagName</code>, <code>fromInt</code>, <code>EnumFieldStruct</code> (an <code>@Struct</code> user), <code>EnumSet</code>.</li>
+                <li><code>std/meta.zig</code>: <code>fields</code>, <code>FieldEnum</code>, <code>ArgsTuple</code> (what <code>io.async</code> uses to type its <code>args</code>).</li>
+                <li><code>std/Io.zig</code>: <code>async</code>, <code>concurrent</code>, <code>Future</code>, the type-erasure pattern.</li>
+                <li><code>std/multi_array_list.zig</code>: a heavy but readable <code>@Struct</code> user.</li>
+                <li><code>std/os/linux.zig</code>: <code>IORING_OP</code>, <code>IOSQE_BIT</code>. <code>std/os/linux/io_uring_sqe.zig</code>: the SQE layout your <code>prep*</code> helpers fill.</li>
+              </ul>
+            </li>
+            <li>Loris Cro, <em>What is Zig's Comptime?</em> (kristoff.it blog): a gentle conceptual tour.</li>
+            <li><code>examples/p5_comptime_test.zig</code>, <code>examples/p5_exercises_test.zig</code>: every snippet above, runnable. <code>examples/p5_compile_errors.zig</code>, <code>examples/p5_error_runtime_arg.zig</code>, <code>examples/p5_error_plain_for.zig</code>: the deliberate compile errors.</li>
+          </ul>
+        </section>
+
+        <div class="checkpoint-card">
+          <p class="checkpoint-card__label">Finished reading?</p>
+          <div class="checkpoint-card__actions">
+            <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark primer read</button>
+            <small>Marks this primer done on this device.</small>
+          </div>
+        </div>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Primer navigation">
+        <a class="stage-nav__link stage-nav__link--prev" href="p4-atomics.html">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">P4 · Atomics &amp; memory model</span>
+        </a>
+        <a class="stage-nav__link stage-nav__link--next" href="p6-allocators.html">
+          <span class="stage-nav__dir">Next →</span>
+          <span class="stage-nav__title">P6 · Allocators</span>
+        </a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="../index.html">Course home</a></p>
+  </footer>
+</body>
+</html>

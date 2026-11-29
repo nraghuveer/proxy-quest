@@ -1,0 +1,953 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Stage 07 · The first reverse proxy — Proxy Quest</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/lesson.js" defer></script>
+</head>
+<body data-stage="01-xray/07">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="../index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="../index.html#project-01-xray">Project 1 · X-Ray</a></li>
+          <li aria-current="page">Stage 07</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Course stages">
+      <nav aria-label="Project 1 stages">
+        <p class="sidebar__title">Project 1 · X-Ray</p>
+        <ol class="stage-list">
+          <li class="stage-item" data-stage="01-xray/00"><a href="00-zig-catchup.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">00</span><span class="stage-name">Zig 0.16 catch-up</span></a></li>
+          <li class="stage-item" data-stage="01-xray/01"><a href="01-hello-ring-fd.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">01</span><span class="stage-name">Hello, ring fd</span></a></li>
+          <li class="stage-item" data-stage="01-xray/02"><a href="02-mapping-the-rings.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">02</span><span class="stage-name">Mapping the rings</span></a></li>
+          <li class="stage-item" data-stage="01-xray/03"><a href="03-first-light-nop.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">03</span><span class="stage-name">First light: NOP</span></a></li>
+          <li class="stage-item" data-stage="01-xray/04"><a href="04-batching-and-pressure.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">04</span><span class="stage-name">Batching &amp; pressure</span></a></li>
+          <li class="stage-item" data-stage="01-xray/05"><a href="05-real-io-files-nvme.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">05</span><span class="stage-name">Real I/O: files &amp; NVMe</span></a></li>
+          <li class="stage-item" data-stage="01-xray/06"><a href="06-echo-on-the-ring.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">06</span><span class="stage-name">Echo on the ring</span></a></li>
+          <li class="stage-item is-current" data-stage="01-xray/07"><a href="07-first-reverse-proxy.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">07</span><span class="stage-name">The first reverse proxy</span></a></li>
+          <li class="stage-item" data-stage="01-xray/08"><a href="08-xray-vision.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">08</span><span class="stage-name">X-Ray vision</span></a></li>
+        </ol>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">Stage 07</p>
+          <h1>The first reverse proxy</h1>
+          <p class="lead">In stage 06 the ring talked to <em>one</em> peer per connection: whatever came in went straight back out. That was a conversation with a mirror. Now we put the ring in the middle of a real conversation between two strangers, a <strong>client</strong> and an <strong>upstream</strong>, and pass bytes between them in both directions at once, without losing a byte, without blocking, and without dropping the polite "I'm done talking" signal that TCP peers send each other.</p>
+          <p class="lead">When this stage passes, <code>xray proxy</code> is a working TCP reverse proxy. It's small, it's honest, and it runs entirely on the ring you built from raw syscalls. Put <code>curl</code> in front of it and it works.</p>
+          <p class="lead">Most of the stage is about <em>ending</em> connections. Moving bytes is the easy part. Ending a session properly while the kernel still holds pointers into your buffers is what separates a toy proxy from a working one.</p>
+          <p class="lesson-meta"><span>Project 1 · X-Ray</span><span class="meta-time">~2.5–3.5 h</span></p>
+          <ul class="chips">
+            <li class="chip">CONNECT + SHUTDOWN ops</li>
+            <li class="chip">two fds, two pipes</li>
+            <li class="chip">half-close (FIN vs close)</li>
+            <li class="chip">backpressure by construction</li>
+            <li class="chip">teardown with ops in flight</li>
+            <li class="chip">ECONNRESET / EPIPE / MSG_NOSIGNAL</li>
+          </ul>
+        </header>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+        <section class="section section--concept" id="concept">
+          <h2>Concept</h2>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Zig primer</p>
+            <p><a href="../primers/p7-async-io.html">Deep dive: Async I/O in Zig 0.16, std.Io, futures and the io_uring backend</a></p>
+          </aside>
+
+          <h3>From echo to proxy: one session, two sockets, two pipes</h3>
+          <p>An echo connection had one fd and one buffer. A proxy <strong>session</strong> has two fds and two independent one-way <strong>pipes</strong>:</p>
+
+          <pre class="diagram">                          ┌──────────────────── Session (slot i) ─────────────────────┐
+                          │                                                           │
+   ┌────────┐  client_fd  │   recv_client     ┌──────────────┐    send_upstream        │  upstream_fd  ┌──────────┐
+   │ client │─────────────┼──────────────────▶│  c2u.buf     │────────────────────────┼──────────────▶│ upstream │
+   │        │             │                   │  len / sent  │                        │               │          │
+   │        │◀────────────┼───────────────────│  u2c.buf     │◀───────────────────────┼───────────────│          │
+   └────────┘             │   send_client     └──────────────┘    recv_upstream        │               └──────────┘
+                          │                                                           │
+                          │  state: free | connecting | streaming | closing           │
+                          │  inflight: ops queued for this session (excl. CLOSEs)     │
+                          │  closes_pending: 0..2      close_issued: bool             │
+                          └───────────────────────────────────────────────────────────┘</pre>
+
+          <p>The pre-supplied helpers on <code>Session</code> turn a direction into the right pieces, so your state machine can be written once and run in both directions:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th><code>dir</code></th><th><code>s.pipe(dir)</code></th><th><code>s.src(dir)</code> (RECV from)</th><th><code>s.dst(dir)</code> (SEND to)</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>.c2u</code></td><td><code>&amp;s.c2u</code></td><td><code>client_fd</code></td><td><code>upstream_fd</code></td></tr>
+                <tr><td><code>.u2c</code></td><td><code>&amp;s.u2c</code></td><td><code>upstream_fd</code></td><td><code>client_fd</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>Every completion has to say <em>which</em> session and <em>which</em> step it belongs to. We reuse the stage 06 trick and pack both into the 64-bit <code>user_data</code>:</p>
+
+          <pre class="diagram"> user_data (u64)
+ ┌───────────────────────────┬──────────────────────────────────────┬──────────┐
+ │ 63 ............... 40     │ 39 ...........................  8    │ 7 ..... 0│
+ │ unused (0)                │ session index (u32)                  │ Op (u8)  │
+ └───────────────────────────┴──────────────────────────────────────┴──────────┘
+  encode(.send_client, 5) = (5 &lt;&lt; 8) | 6 = 0x0506</pre>
+
+          <p>There are 11 ops: <code>accept=1, connect, recv_client, send_upstream, recv_upstream, send_client, shutdown_upstream, shutdown_client, close_client, close_upstream, tick</code> (<code>tick</code> is stage 08's). Splitting <code>recv</code> into <code>recv_client</code> and <code>recv_upstream</code>, and so on, means the op alone tells you the direction. You never need to compare fds.</p>
+
+          <p>The memory layout is boring on purpose. <code>Proxy.init</code> allocates everything up front, and nothing in the hot path allocates:</p>
+
+          <pre class="diagram"> sessions: []Session   (max_sessions entries)
+ bufs:     []u8        (max_sessions * 2 * buf_size bytes, one allocation)
+
+  bufs ┌──────────┬──────────┬──────────┬──────────┬─────┬──────────┬──────────┐
+       │ s0.c2u   │ s0.u2c   │ s1.c2u   │ s1.u2c   │ ... │ sN.c2u   │ sN.u2c   │
+       └──────────┴──────────┴──────────┴──────────┴─────┴──────────┴──────────┘
+        [(2i)*bs ..][0..bs]   [(2i+1)*bs ..][0..bs]
+
+ free_slots: ArrayList(u32) = [N-1, ..., 2, 1, 0]   ← pop() hands out slot 0 first</pre>
+
+          <h3>The lifecycle of a session</h3>
+
+          <pre class="diagram">                    ACCEPT cqe (res = client fd)
+                    pop free slot, socketTcp() for the upstream (plain syscall)
+                               │
+                               ▼
+   ┌──────┐   CONNECT     ┌────────────┐  CONNECT res ≥ 0   ┌───────────┐
+   │ free │──────────────▶│ connecting │───────────────────▶│ streaming │
+   └──────┘   queued      └────────────┘  RECV on both      └───────────┘
+      ▲                         │          pipes                 │
+      │                         │ CONNECT res &lt; 0                │ any error, or
+      │                         │ (upstream_failures += 1)       │ both pipes .done
+      │                         ▼                                ▼
+      │                    ┌─────────────────────────────────────────┐
+      │                    │ closing                                 │
+      │                    │  1. shutdown(SHUT_RDWR) both fds (sync) │
+      │                    │  2. wait for inflight == 0              │
+      │                    │  3. CLOSE both through the ring         │
+      │                    └─────────────────────────────────────────┘
+      │                                         │
+      └──────── both CLOSE cqes in (closes_pending == 0): completed += 1</pre>
+
+          <p>Why create the upstream socket with a plain <code>socket(2)</code> call (<code>net.socketTcp()</code>)? Project 1 doesn't use <code>IORING_OP_SOCKET</code> (5.19+), and <code>socket(2)</code> never blocks anyway. It allocates an fd and a struct and returns. The slow part of reaching a server is the TCP handshake, and that does go on the ring as <strong>CONNECT</strong>.</p>
+
+          <h3>CONNECT: same SQE field, different meaning</h3>
+          <p>Here's the stage 06 cheat-sheet row next to the new one:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>op</th><th><code>fd</code></th><th><code>addr</code></th><th><code>len</code></th><th><code>off</code></th></tr>
+              </thead>
+              <tbody>
+                <tr><td>ACCEPT</td><td>listen fd</td><td><code>*sockaddr</code>/0</td><td>0</td><td><strong>pointer</strong> to a <code>socklen_t</code></td></tr>
+                <tr><td>CONNECT</td><td>socket</td><td><code>*sockaddr</code></td><td>0</td><td>the <strong>length itself</strong> (value)</td></tr>
+                <tr><td>SHUTDOWN</td><td>socket</td><td>0</td><td><code>how</code></td><td>0</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>In the kernel, both ops read that 64-bit slot as <code>sqe-&gt;addr2</code> (Zig's <code>io_uring_sqe</code> calls the union member <code>off</code>). <code>io_accept_prep</code> in <code>io_uring/net.c</code> does <code>u64_to_user_ptr(READ_ONCE(sqe-&gt;addr2))</code>, because accept has to <em>write</em> the peer address length back. <code>io_connect_prep</code> does <code>conn-&gt;addr_len = READ_ONCE(sqe-&gt;addr2)</code>, because connect only needs to read it. It's the same bits with a different contract. If you put a pointer there for CONNECT, the kernel truncates the pointer into an <code>int</code> length, which is garbage, and <code>move_addr_to_kernel</code> rejects anything outside <code>0..sizeof(struct sockaddr_storage)</code> with <code>-EINVAL</code>.</p>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><strong>Under the hood: CONNECT on a <em>blocking</em> socket doesn't block you.</strong> <code>net.socketTcp()</code> makes an ordinary blocking socket, yet your event loop never stalls. When io_uring issues the request inline it forces non-blocking mode (<code>O_NONBLOCK</code> for that attempt). <code>__sys_connect_file</code> sends the SYN and comes back with <code>-EINPROGRESS</code>. io_uring then arms an internal poll on the socket. That's the <code>IORING_FEAT_FAST_POLL</code> bit you checked in stage 01. When the SYN-ACK arrives and the socket turns writable, the wake-up re-issues the request and it completes. RECV and SEND work the same way: try once without blocking, and on <code>EAGAIN</code> park on the socket's wait queue instead of occupying a thread. Keep this "parked on a wait queue" picture in mind. It matters a lot at teardown time.</p>
+          </aside>
+
+          <h3>The pump: one op in flight per direction</h3>
+          <p>Each pipe runs the same little loop:</p>
+
+          <pre class="diagram">             ┌──────────────────────────────────────────────────────────┐
+             │                                                          │
+             ▼                                                          │
+      ┌─────────────┐  RECV res &gt; 0         ┌───────────┐  sent == len  │
+ ────▶│  receiving  │──────────────────────▶│  sending  │───────────────┘
+      │ RECV(src)   │  len = res, sent = 0  │ SEND(dst, │  bytes_* += len
+      └─────────────┘                       │ buf[sent..│
+             │                              │   len])   │◀──┐ short send:
+             │ RECV res == 0 (EOF)          └───────────┘   │ sent += res,
+             │ half_closes += 1                   │  └──────┘ SEND the rest
+             ▼                                    │
+      ┌───────────────┐  SHUTDOWN cqe   ┌──────┐  │ res &lt; 0
+      │ shutting_down │────────────────▶│ done │  │
+      │ SHUTDOWN(dst, │                 └──────┘  ▼
+      │   SHUT_WR)    │                  both  ─────▶ teardown
+      └───────────────┘                  done
+             RECV res &lt; 0 ──────────────────────────▶ teardown</pre>
+
+          <p>The rule "exactly one op in flight per pipe" isn't a simplification we'll fix later. It falls out of <strong>buffer ownership</strong>. While a SEND is in flight, the kernel is reading <code>c2u.buf</code>. While a RECV is in flight, the kernel is <em>writing</em> into <code>c2u.buf</code>. Run both at once on one buffer and they overwrite each other. With one buffer per direction and one op per buffer, the buffer always has exactly one owner, either you or the kernel.</p>
+
+          <p>That rule also gives you <strong>backpressure for free</strong>:</p>
+
+          <pre class="diagram">  fast client                    proxy                              slow upstream
+ ┌───────────┐   TCP window   ┌───────────────────────────────┐   ┌──────────────┐
+ │ send()    │═══════════════▶│ client sock rcvbuf  [██████]  │   │              │
+ │ blocks    │  shrinks to 0  │        ▲ (no RECV posted:     │   │ reads slowly │
+ │ (or EAGAIN│◀── window = 0 ─│        │  pipe is .sending)   │   │              │
+ └───────────┘                │ c2u.buf [8 KiB] ── SEND ─────▶│══▶│ rcvbuf full  │
+                              │        (parked: upstream's    │   │              │
+                              │         sndbuf is full)       │   │              │
+                              └───────────────────────────────┘   └──────────────┘</pre>
+
+          <p>When the upstream is slow, our SEND to it parks and our pipe stays <code>.sending</code>. We don't post a RECV on the client, so the client's bytes pile up in the <em>kernel's</em> receive buffer for that socket. TCP advertises a shrinking window, and eventually the client's own <code>send()</code> blocks. The slowness travels back to the source over TCP's flow control, and the proxy's memory stays at exactly <code>2 × buf_size</code> per session whatever the traffic does. A proxy that "helpfully" kept reading into an ever-growing queue would let one slow upstream eat all your RAM. The <code>1 MiB each way with backpressure</code> test pushes 1 MiB through 8 KiB buffers in both directions at once to check this.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p><strong>Short sends.</strong> A SEND can complete with fewer bytes than you asked for. Loopback with blocking sockets almost never does this (see stage 06), but the state machine has to handle it anyway: <code>sent += res</code>, and if <code>sent &lt; len</code>, SEND <code>buf[sent..len]</code> again. Only when the whole buffer has gone out do you count <code>bytes_c2u</code>/<code>bytes_u2c</code> and RECV again.</p>
+          </aside>
+
+          <h3>Half-close: FIN is a message, not a hang-up</h3>
+          <p>A TCP connection is two independent byte streams. <code>shutdown(fd, SHUT_WR)</code> closes <em>your</em> sending direction. The kernel sends a <strong>FIN</strong>, and the peer's <code>recv</code> returns <strong>0</strong> (EOF) once it has read everything before it. The peer can still send to you, and you can still read. That's a <strong>half-close</strong>, and plenty of real protocols depend on it: <code>nc -N</code>, HTTP/1.0-style "request then EOF" clients, <code>ssh host cmd &lt; file</code>, rsync, and many RPC protocols. The rule is "I've sent my whole request; now send me the answer."</p>
+
+          <p>A proxy has to <em>forward</em> the FIN, not act on it. If you treat the client's EOF as "the session is over" and close everything, you hang up on the client before the answer comes back. The test upstream <code>reverse_on_eof</code> makes this concrete: it reads until EOF and only <em>then</em> replies with the reversed bytes.</p>
+
+          <pre class="diagram"> client                         proxy                                 upstream (reverse_on_eof)
+   │ 100 KiB ──────────────────▶ recv_client → send_upstream ────────▶ │ reading...
+   │ shutdown(SHUT_WR)  ─FIN───▶ recv_client res = 0 (EOF)             │
+   │                             c2u: .shutting_down                   │
+   │                             SHUTDOWN(upstream_fd, SHUT_WR) ─FIN──▶│ recv() = 0, got it all
+   │                             c2u: .done                            │
+   │                                                                   │ reverse, send 100 KiB
+   │ ◀──────────────────────────── send_client ← recv_upstream ◀───────│
+   │                                                                   │ close()  ─FIN─▶
+   │                             recv_upstream res = 0 (EOF)           │
+   │ ◀─FIN── SHUTDOWN(client_fd, SHUT_WR)                              │
+   │ recv() = 0                  u2c: .done → both done → teardown     │
+   │ close()                     CLOSE client, CLOSE upstream          │</pre>
+
+          <p><code>half_closes</code> ends at 2, one per direction.</p>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>EOF is <code>res == 0</code>, never an error.</strong> A RECV that completes with <code>res = 0</code> means "the peer sent FIN and you've read everything before it". That's normal and expected, and it calls for a SHUTDOWN. A negative <code>res</code> is a real error (<code>-ECONNRESET</code> and friends) and calls for teardown. If you fold both into "teardown", the <code>half-close is forwarded</code> test fails: the client gets EOF instead of its reply. (The 5-second socket timeouts in the harness usually fire before the 10-second watchdog, so you'll most likely see <code>reply length: expected 102400, got 0</code> or <code>client: reading the reply failed: Timeout</code>, each followed by a <code>hint:</code> line about forwarding the half-close, rather than a TIMEOUT hint.)</p>
+          </aside>
+
+          <h3>When things go wrong: the error zoo</h3>
+          <p>Every error arrives the same way: <code>cqe.res = -errno</code>. Here are the ones a proxy meets:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>where</th><th><code>res</code></th><th>what happened</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>CONNECT</td><td><code>-ECONNREFUSED</code></td><td>nothing listening on the upstream port; the peer replied RST to our SYN</td></tr>
+                <tr><td>RECV</td><td><code>-ECONNRESET</code></td><td>the peer sent RST (e.g. <code>close()</code> with <code>SO_LINGER {1, 0}</code>, or closed with unread data)</td></tr>
+                <tr><td>SEND</td><td><code>-EPIPE</code></td><td>our side can't send any more (we shut down writing, or the connection is already dead)</td></tr>
+                <tr><td>SEND</td><td><code>-ECONNRESET</code></td><td>the RST arrived and this is the first operation to hear about it</td></tr>
+                <tr><td>ACCEPT</td><td><code>-ECONNABORTED</code></td><td>a client connected and reset before we accepted it: ignore it and re-arm</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>The policy is short: <strong>CONNECT failure counts as <code>upstream_failures += 1</code>; any negative RECV/SEND tears the session down.</strong> The client of a refused session then sees EOF (or RST), which is exactly what the <code>upstream refuses</code> test expects.</p>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong><code>MSG_NOSIGNAL</code> on every SEND.</strong> Writing to a stream socket that can no longer send makes the kernel raise <strong>SIGPIPE</strong> at the writer, as well as returning <code>EPIPE</code> (see <code>send(2)</code>). SIGPIPE's default action terminates the process, and that would take every session down with it. <code>MSG.NOSIGNAL</code> in <code>sqe.rw_flags</code> gives you the <code>-EPIPE</code> in the CQE and no signal. The tests attach a <code>SendChecker</code> observer that inspects every SEND SQE you publish, so forgetting the flag fails every test that sends, like this: <code>2 of 2 SEND SQEs were published without MSG.NOSIGNAL in rw_flags.</code></p>
+          </aside>
+
+          <h3>Teardown: the part everybody gets wrong</h3>
+          <p>Your first instinct on error is "close both fds and free the slot". On a ring, each of those three actions is a bug:</p>
+
+          <ol>
+            <li><strong><code>close(fd)</code> doesn't cancel anything.</strong> When io_uring accepts a request on an fd, it takes its own reference to the underlying <code>struct file</code>. Closing the fd removes the <em>number</em> from your fd table, but the socket lives on, because the parked RECV still holds it. That RECV may never complete. Your session would wait forever for an <code>inflight</code> that never reaches zero.</li>
+            <li><strong>fd numbers get reused.</strong> The next ACCEPT can hand back the same number. Any SQE you still had queued for the old session now points at somebody else's connection.</li>
+            <li><strong>Freeing the slot frees the buffer.</strong> If a RECV is still parked on <code>c2u.buf</code> and you give that slot to a new session, the kernel will eventually write the <em>old</em> peer's bytes into the <em>new</em> session's buffer. It's a use-after-free, and the one doing the writing is the kernel.</li>
+          </ol>
+
+          <p>So teardown is a little protocol of its own:</p>
+
+          <pre class="diagram"> event                                   session state          inflight  closes_pending
+ ───────────────────────────────────────────────────────────────────────────────────────
+ SEND→client cqe: res = -ECONNRESET      streaming → closing        1         0
+   teardown(slot):
+     state = .closing
+     shutdown(client_fd,   SHUT_RDWR)   ← plain syscall, returns immediately
+     shutdown(upstream_fd, SHUT_RDWR)   ← wakes the RECV parked on upstream_fd
+     finishTeardown(): inflight != 0 → not yet
+ RECV←upstream cqe: res = 0 (woken)      closing (result ignored)   0         0
+   finishTeardown(): inflight == 0, !close_issued
+     CLOSE(client_fd), CLOSE(upstream_fd) via the ring             0         2
+ close_client cqe                        closing                    0         1
+ close_upstream cqe                      → free                     0         0
+   freeSession(): slot back on free_slots, active -= 1, completed += 1</pre>
+
+          <p>Three counters make this work:</p>
+
+          <ul>
+            <li><strong><code>inflight</code></strong> counts every op you've queued for the session <em>except</em> the final two CLOSEs: CONNECT, RECV, SEND, SHUTDOWN. <code>+= 1</code> when you queue one, <code>-= 1</code> when its CQE arrives. It's a <code>u8</code>, so in a Debug build a missed <code>+= 1</code> shows up as <code>panic: integer overflow</code> the next time you decrement.</li>
+            <li><strong><code>close_issued</code></strong> makes sure the two CLOSEs go out exactly once. Several CQEs can trigger <code>finishTeardown</code> once the session is <code>.closing</code>.</li>
+            <li><strong><code>closes_pending</code></strong> goes from 2 to 0 as the CLOSE CQEs arrive. The slot is free only when <em>both</em> have completed, because until then the kernel may still be using those fd numbers.</li>
+          </ul>
+
+          <p>Once the session is <code>.closing</code>, the CQEs that trickle in (woken RECVs returning 0, SENDs returning <code>-EPIPE</code>) are <strong>ignored</strong>. You decrement <code>inflight</code>, try <code>finishTeardown</code>, and do nothing else. Don't SEND a buffer you just RECV'd into a session you're tearing down.</p>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><strong>Under the hood: why <code>shutdown(SHUT_RDWR)</code> wakes a parked RECV.</strong> <code>shutdown(2)</code> acts on the <em>socket</em>, not the fd. In <code>net/ipv4/af_inet.c</code>, <code>inet_shutdown</code> ORs the requested bits into <code>sk-&gt;sk_shutdown</code> (<code>RCV_SHUTDOWN | SEND_SHUTDOWN</code> for <code>SHUT_RDWR</code>), lets TCP send its FIN via <code>tcp_shutdown</code>, and then calls <code>sk-&gt;sk_state_change(sk)</code>. That callback wakes everyone on the socket's wait queue, and io_uring's internal poll entry for your parked RECV is on that queue. io_uring re-issues the request, <code>tcp_recvmsg</code> sees <code>RCV_SHUTDOWN</code>, and the RECV completes with <code>0</code>. A parked SEND sees <code>SEND_SHUTDOWN</code> and completes with <code>-EPIPE</code> (no signal, thanks to <code>MSG_NOSIGNAL</code>). The kernel-side reference that was keeping the socket alive is dropped when the CQE is posted, and the CLOSEs then free it.</p>
+            <p>This works, but it's a blunt tool. It's a synchronous syscall per fd, it only works on sockets, and it affects the <em>socket</em> rather than the specific <em>request</em>. Project 2 (<strong>Gremlin</strong>) replaces it with <code>IORING_OP_ASYNC_CANCEL</code>, which cancels an in-flight request by its <code>user_data</code>, so you can cancel <em>exactly</em> the op you mean, on any kind of fd, and get a CQE telling you how it went.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>The Proxy must not move while <code>run</code> is active.</strong> The CONNECT SQE's <code>addr</code> points at <code>self.upstream</code>, and in stage 08 the TIMEOUT SQE points at <code>self.tick_ts</code>. If the <code>Proxy</code> value gets copied (returned by value again, moved into another struct) after <code>run</code> starts, those SQEs point at stale stack memory. <code>init</code> returns by value, which is fine, because <code>init</code> submits nothing. Store the result where it will live, then call <code>run</code> on that copy.</p>
+          </aside>
+
+          <h3>One <code>run</code> loop, many sessions</h3>
+          <p><code>run</code> is the same shape as the echo server's loop. One ACCEPT is always armed. Every completion goes through <code>handle</code>, and <code>handle</code> queues whatever comes next:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/proxy.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/proxy.zig (shape of Proxy.run)
+arm ACCEPT
+while (max_sessions == null or completed &lt; max_sessions) {
+    _ = try ring.submitAndWait(1);      // one syscall: submit everything queued, wait for ≥ 1
+    while (ring.peekCqe()) |ptr| {      // drain everything that's ready
+        const cqe = ptr.*;              // copy first...
+        ring.cqeSeen(ptr);              // ...then release the slot to the kernel
+        try handle(cqe, limits);        // may queue new SQEs (flushed on the next turn)
+    }
+}</code></pre>
+          </figure>
+
+          <p><code>handle</code> takes a <strong>copy</strong> of the CQE because <code>cqeSeen</code> hands the slot back to the kernel, and the kernel may overwrite it as soon as you've advanced the head.</p>
+        </section>
+
+        <section class="section section--goal" id="goal">
+          <h2>Goal</h2>
+          <p class="lead">Build <code>xray proxy</code>: a reverse proxy that accepts clients on a listening socket, connects each one to a fixed upstream, and pumps bytes both ways until both sides are finished. It forwards half-closes, applies backpressure, survives refused upstreams and mid-stream resets, and never frees a session while the kernel still has an op in flight for it. All socket I/O goes through your ring.</p>
+
+          <p>When you're done, <code>./quest test 07</code> passes all seven stage-07 tests (and everything before), and this works in a container:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd"> xray proxy --listen :8081 --upstream 127.0.0.1:9000 --sessions 2 &amp;</span></span>
+<span class="term-line">proxy 0.0.0.0:8081 -&gt; 127.0.0.1:9000</span>
+<span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd"> printf "hello, proxy\n" | nc 127.0.0.1 8081</span></span>
+<span class="term-line">hello, proxy</span>
+<span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd"> head -c 1048576 /dev/urandom | nc 127.0.0.1 8081 | wc -c</span></span>
+<span class="term-line">1048576</span>
+<span class="term-line">done: 2 sessions, 1048589 bytes c2u, 1048589 bytes u2c</span></code></pre>
+          </div>
+
+          <p>(1048589 = 13 bytes of <code>hello, proxy\n</code> plus 1 MiB. Busybox <code>nc</code> half-closes when its stdin ends, the echo server closes after EOF, and your proxy forwards both FINs. That whole exchange is the half-close dance from the diagram above.)</p>
+        </section>
+
+        <section class="section section--task" id="your-task">
+          <h2>Your task</h2>
+          <p>Files: <code>src/ops.zig</code> and <code>src/proxy.zig</code>. The types (<code>Op</code>, <code>Pipe</code>, <code>PipeState</code>, <code>Dir</code>, <code>Session</code> with <code>pipe/src/dst</code>, <code>Options</code>, <code>RunLimits</code>, <code>TickFn</code>, <code>Error</code>, the <code>Proxy</code> fields) are pre-supplied. You're free to add private helpers. The reference uses <code>onAccept</code>, <code>startRecv</code>, <code>startSend</code>, <code>teardown</code>, <code>finishTeardown</code>, <code>freeSession</code>, <code>armAccept</code> (and <code>armTick</code> in stage 08).</p>
+
+          <ol class="task-list">
+            <li>
+              <p><strong><code>ops.prepConnect</code></strong> (<code>src/ops.zig</code>)</p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/ops.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/ops.zig
+pub fn prepConnect(sqe: *Sqe, fd: linux.fd_t, addr: *const linux.sockaddr, addrlen: linux.socklen_t, user_data: u64) void</code></pre>
+              </figure>
+              <p>Zero the whole SQE, then: opcode <code>.CONNECT</code>, <code>fd</code>, <code>addr = @intFromPtr(addr)</code>, <code>off = addrlen</code> (<strong>the value</strong>), <code>user_data</code>. The test pre-fills the SQE with <code>0xAA</code> and checks <code>off == @sizeOf(sockaddr.in)</code> and <code>len == 0</code>.</p>
+            </li>
+
+            <li>
+              <p><strong><code>ops.prepShutdown</code></strong> (<code>src/ops.zig</code>)</p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/ops.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/ops.zig
+pub fn prepShutdown(sqe: *Sqe, fd: linux.fd_t, how: u32, user_data: u64) void</code></pre>
+              </figure>
+              <p>Zero, opcode <code>.SHUTDOWN</code>, <code>fd</code>, <code>len = how</code> (<code>linux.SHUT.RD/WR/RDWR</code> = 0/1/2), <code>addr = 0</code>, <code>user_data</code>.</p>
+            </li>
+
+            <li>
+              <p><strong><code>proxy.encode</code> / <code>proxy.decode</code></strong> (<code>src/proxy.zig</code>)</p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/proxy.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/proxy.zig
+pub fn encode(op: Op, session: u32) u64     // (session &lt;&lt; 8) | op
+pub fn decode(user_data: u64) Decoded       // Decoded = struct { op: Op, session: u32 }</code></pre>
+              </figure>
+              <p><code>encode(.send_client, 5) == 0x0506</code>, and <code>decode(encode(.close_upstream, 42))</code> round-trips.</p>
+            </li>
+
+            <li>
+              <p><strong><code>Proxy.init</code></strong></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/proxy.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/proxy.zig
+pub fn init(gpa: Allocator, ring: *Ring, listen_fd: sys.fd_t, upstream: net.Address, opts: Options) Error!Proxy</code></pre>
+              </figure>
+              <p>Allocate <code>opts.max_sessions</code> sessions and <strong>one</strong> buffer region of <code>max_sessions * buf_size * 2</code> bytes, and give each session its <code>c2u</code>/<code>u2c</code> slices. Fill <code>free_slots</code> with every slot index (reserve capacity up front, so that pushing a slot back later can't fail). Store <code>upstream.toSockaddr()</code>. Use <code>errdefer</code> on each allocation. Submit nothing.</p>
+            </li>
+
+            <li>
+              <p><strong><code>Proxy.deinit</code></strong></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/proxy.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/proxy.zig
+pub fn deinit(self: *Proxy) void</code></pre>
+              </figure>
+              <p>For any session that isn't <code>.free</code>, <code>sys.close</code> whichever fds are still <code>&gt;= 0</code> (this matters if <code>run</code> returned with an error). Then free <code>free_slots</code>, <code>bufs</code>, <code>sessions</code>. The test allocator flags leaks.</p>
+            </li>
+
+            <li>
+              <p><strong><code>Proxy.run</code></strong></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/proxy.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/proxy.zig
+pub fn run(self: *Proxy, limits: RunLimits) Error!void</code></pre>
+              </figure>
+              <p>Arm one ACCEPT (<code>SOCK.CLOEXEC</code>, <code>user_data = encode(.accept, 0)</code>), then loop: <code>submitAndWait(1)</code>, then drain every ready CQE (copy, <code>cqeSeen</code>, <code>handle</code>). Return once <code>completed == limits.max_sessions</code> (<code>null</code> means forever). Leave a stage-08 hook for the tick TIMEOUT; you'll fill it in next stage.</p>
+            </li>
+
+            <li>
+              <p><strong><code>Proxy.handle</code></strong>: the state machine</p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/proxy.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/proxy.zig
+pub fn handle(self: *Proxy, cqe: Cqe, limits: RunLimits) Error!void</code></pre>
+              </figure>
+              <p>The doc comment in the stub is the spec. In short:</p>
+              <ul>
+                <li><strong>accept</strong>: re-arm ACCEPT <em>first</em>. On <code>res &lt; 0</code>, ignore <code>ECONNABORTED</code>, <code>EINTR</code>, <code>EAGAIN</code>, <code>ENFILE</code>, <code>EMFILE</code>, and return <code>error.AcceptFailed</code> for anything else. Otherwise pop a free slot (none left: close the fd, <code>rejected += 1</code>), create the upstream socket with <code>net.socketTcp()</code>, reset the session's fields, <code>state = .connecting</code>, <code>accepted += 1</code>, <code>active += 1</code>, and queue CONNECT to <code>&amp;self.upstream</code> (<code>inflight += 1</code>).</li>
+                <li><strong>close_client / close_upstream</strong>: <code>closes_pending -= 1</code>. At 0, free the slot (<code>state = .free</code>, fds = -1, back on <code>free_slots</code>, <code>active -= 1</code>, <code>completed += 1</code>).</li>
+                <li><strong>everything else</strong> (connect, recv_*, send_*, shutdown_*): <code>inflight -= 1</code>. If the session is <code>.closing</code>, try to finish the teardown and stop there. Otherwise:
+                  <ul>
+                    <li>connect: <code>res &lt; 0</code> gives <code>upstream_failures += 1</code> and teardown. Otherwise <code>state = .streaming</code> and RECV on both pipes.</li>
+                    <li>recv: <code>&lt; 0</code> means teardown. <code>== 0</code> means <code>half_closes += 1</code>, pipe <code>.shutting_down</code>, and SHUTDOWN(<code>dst</code>, <code>SHUT.WR</code>). <code>&gt; 0</code> means <code>len = res</code>, <code>sent = 0</code>, and SEND.</li>
+                    <li>send: <code>&lt; 0</code> means teardown. Short means SEND the rest. Done means <code>bytes_c2u</code>/<code>bytes_u2c += len</code> and RECV again.</li>
+                    <li>shutdown: that pipe is <code>.done</code>. When both are, teardown.</li>
+                  </ul>
+                </li>
+                <li>Every SEND carries <code>linux.MSG.NOSIGNAL</code>. Every queued session op does <code>inflight += 1</code>, except the two final CLOSEs.</li>
+              </ul>
+            </li>
+          </ol>
+
+          <p>Tests (<code>tests/stage07.zig</code>). Every server test ends with <code>expectClean</code>, which checks that <code>completed</code> is right, <code>active == 0</code>, every session is <code>.free</code>, every slot is back on <code>free_slots</code>, and that every SEND had <code>MSG.NOSIGNAL</code>.</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>test</th><th>what it catches</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>user_data encoding and CONNECT / SHUTDOWN fields</td><td>CONNECT <code>off</code> as a pointer, <code>how</code> in the wrong field, a stale field from the <code>0xAA</code> fill</td></tr>
+                <tr><td>bytes flow client -&gt; upstream -&gt; client</td><td>the basic path: ACCEPT → socket → CONNECT → RECV both → SEND; <code>"hello proxy"</code> comes back <code>"HELLO PROXY"</code>, 11 bytes each way</td></tr>
+                <tr><td>half-close is forwarded in both directions</td><td>EOF handled as an error; FIN not forwarded; <code>half_closes == 2</code></td></tr>
+                <tr><td>1 MiB each way with backpressure</td><td>short sends, RECVing again before the buffer is drained, <code>buf_size = 8192</code></td></tr>
+                <tr><td>4 concurrent sessions</td><td>cross-talk between sessions (bad <code>user_data</code> decoding, shared buffers)</td></tr>
+                <tr><td>upstream refuses: the client gets EOF and the session is cleaned up</td><td>CONNECT error path, <code>upstream_failures == 1</code>, the client must not hang</td></tr>
+                <tr><td>a client reset mid-stream does not kill the proxy (no SIGPIPE)</td><td>teardown with a RECV parked on the other fd, SIGPIPE, freeing too early</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="section section--hints" id="hints">
+          <h2>Hints</h2>
+          <p>Try each function on your own first. Each tier gives away more than the last.</p>
+
+          <h3><code>prepConnect</code></h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: prepConnect</summary>
+              <div class="hint__body">
+                <p>You've written five prep helpers already. This one differs from <code>prepAccept</code> in exactly one way, and the test's hint message tells you which.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: prepConnect</summary>
+              <div class="hint__body">
+                <p>Reuse whatever zeroing helper your <code>ops.zig</code> already has (<code>sqe.* = std.mem.zeroes(Sqe)</code> plus opcode, fd and user_data). Then set two fields: <code>addr</code> gets the pointer as an integer, <code>off</code> gets <code>addrlen</code> widened to <code>u64</code>. <code>prepShutdown</code> is the same pattern with <code>len = how</code> and nothing else.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: prepConnect</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/ops.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/ops.zig
+pub fn prepConnect(sqe: *Sqe, fd: linux.fd_t, addr: *const linux.sockaddr, addrlen: linux.socklen_t, user_data: u64) void {
+    reset(sqe, .CONNECT, fd, user_data);   // your stage-03 zero+opcode+fd+user_data helper
+    sqe.addr = /* pointer → integer */;
+    sqe.off = /* the length VALUE, not &amp;addrlen */;
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3><code>Proxy.init</code></h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: Proxy.init</summary>
+              <div class="hint__body">
+                <p>Two allocations, one list, one loop. Slicing a big buffer into per-session pieces is the same trick as the echo server's <code>bufs</code>, with twice as many pieces.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: Proxy.init</summary>
+              <div class="hint__body">
+                <ol>
+                  <li><code>sessions = try gpa.alloc(Session, n)</code> with <code>errdefer gpa.free(sessions)</code>.</li>
+                  <li><code>bufs = try gpa.alloc(u8, n * buf_size * 2)</code> (widen to <code>usize</code> before multiplying) with <code>errdefer</code>.</li>
+                  <li><code>var free_slots: std.ArrayList(u32) = .empty;</code>, its <code>errdefer free_slots.deinit(gpa)</code>, and <code>try free_slots.ensureTotalCapacity(gpa, n)</code>. Reserving capacity now means <code>appendAssumeCapacity</code> can never fail later, in the middle of a teardown.</li>
+                  <li>For each session <code>i</code>: <code>s.* = .{ .c2u = .{ .buf = ... }, .u2c = .{ .buf = ... } }</code>. Every other field has a default.</li>
+                  <li>Push slot indices from <code>n-1</code> down to <code>0</code>, so <code>pop()</code> hands out slot 0 first. That's not required, but it makes debugging much nicer.</li>
+                </ol>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: Proxy.init</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/proxy.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/proxy.zig (inside Proxy)
+for (sessions, 0..) |*s, i| {
+    s.* = .{
+        .c2u = .{ .buf = bufs[(2 * i) * bs ..][0..bs] },
+        .u2c = .{ .buf = bufs[(2 * i + 1) * bs ..][0..bs] },
+    };
+}
+var i: u32 = opts.max_sessions;
+while (i &gt; 0) { i -= 1; free_slots.appendAssumeCapacity(i); }
+return .{
+    .gpa = gpa, .ring = ring, .listen_fd = listen_fd,
+    .upstream = /* net.Address has a helper for this */,
+    .sessions = sessions, .bufs = bufs, .free_slots = free_slots,
+};</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3><code>Proxy.run</code></h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: Proxy.run</summary>
+              <div class="hint__body">
+                <p>It's your <code>EchoServer.run</code> with a different exit condition. Which counter means "a session is completely gone"?</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: Proxy.run</summary>
+              <div class="hint__body">
+                <p>Write a tiny <code>armAccept()</code> helper (<code>getSqeAuto</code>, <code>prepAccept(sqe, listen_fd, null, null, linux.SOCK.CLOEXEC, encode(.accept, 0))</code>). You'll call it from <code>run</code> <em>and</em> from the accept handler. The loop condition is <code>limits.max_sessions == null or self.completed &lt; limits.max_sessions.?</code>. Inside, call <code>submitAndWait(1)</code> and then a <code>while (peekCqe())</code> drain. Copy the CQE <em>before</em> <code>cqeSeen</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: Proxy.run</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/proxy.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/proxy.zig (inside Proxy)
+pub fn run(self: *Proxy, limits: RunLimits) Error!void {
+    try self.armAccept();
+    // stage 08: if (limits.tick_ns &gt; 0) { set self.tick_ts; arm the tick }
+    while (/* not enough sessions completed */) {
+        _ = try self.ring.submitAndWait(1);
+        while (self.ring.peekCqe()) |cqe_ptr| {
+            const cqe = cqe_ptr.*;
+            self.ring.cqeSeen(cqe_ptr);
+            try self.handle(cqe, limits);
+        }
+    }
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3><code>Proxy.handle</code> (accept &amp; connect)</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: Proxy.handle (accept &amp; connect)</summary>
+              <div class="hint__body">
+                <p>Re-arm first, decide later. If you return early on an error before re-arming, the proxy quietly stops accepting, and the next test's watchdog fires. Then remember that the upstream socket is created with a plain syscall, and only the CONNECT goes through the ring.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: Proxy.handle (accept &amp; connect)</summary>
+              <div class="hint__body">
+                <p>Split <code>handle</code> into a top-level <code>switch (d.op)</code>:</p>
+                <ul>
+                  <li><code>.accept</code> goes to <code>onAccept(cqe.res)</code>.</li>
+                  <li><code>.close_client, .close_upstream</code> updates <code>closes_pending</code> and maybe frees the slot.</li>
+                  <li><code>.tick</code> is stage 08. For now just <code>return</code>.</li>
+                  <li><code>_</code> (unknown op) is ignored.</li>
+                  <li>Everything else falls through to the common "live session" code: <code>s.inflight -= 1; if (s.state == .closing) return self.finishTeardown(slot);</code> followed by a second switch.</li>
+                </ul>
+                <p>In <code>onAccept</code>: turn <code>-res</code> into a <code>linux.E</code> with <code>@enumFromInt</code> to pick out the benign errnos. Pop a slot with <code>free_slots.pop() orelse { close, rejected += 1, return }</code>. If <code>net.socketTcp()</code> fails, close the client, push the slot back, and count an upstream failure. Then <strong>reset every per-session field</strong> (state, inflight, closes_pending, close_issued, both pipe states), because a reused slot still holds its last tenant's values. Finally queue CONNECT with <code>@ptrCast(&amp;self.upstream), @sizeOf(linux.sockaddr.in)</code>.</p>
+                <p>On the CONNECT completion: <code>res &lt; 0</code> means <code>upstream_failures += 1</code> and teardown. Otherwise go to <code>.streaming</code> and call <code>startRecv(slot, .c2u)</code> and <code>startRecv(slot, .u2c)</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: Proxy.handle (accept &amp; connect)</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/proxy.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/proxy.zig (inside Proxy)
+fn onAccept(self: *Proxy, res: i32) Error!void {
+    try self.armAccept();
+    if (res &lt; 0) {
+        const e: linux.E = @enumFromInt(-res);
+        switch (e) {
+            .CONNABORTED, .INTR, .AGAIN, .NFILE, .MFILE =&gt; return,
+            else =&gt; return error.AcceptFailed,
+        }
+    }
+    const client_fd: sys.fd_t = res;
+    const slot = self.free_slots.pop() orelse { /* close, count, return */ };
+    const upstream_fd = net.socketTcp() catch { /* close client, push slot back, count */ };
+    const s = &amp;self.sessions[slot];
+    // fds, state = .connecting, inflight = 0, closes_pending = 0, close_issued = false,
+    // both pipe states = .receiving; accepted += 1; active += 1
+    const sqe = try self.ring.getSqeAuto();
+    ops.prepConnect(sqe, upstream_fd, @ptrCast(&amp;self.upstream), @sizeOf(linux.sockaddr.in), encode(.connect, slot));
+    s.inflight += 1;
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3><code>Proxy.handle</code> (pumping &amp; half-close)</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: Proxy.handle (pumping &amp; half-close)</summary>
+              <div class="hint__body">
+                <p>Write <code>startRecv(slot, dir)</code> and <code>startSend(slot, dir)</code> once, and use <code>s.pipe(dir)</code>, <code>s.src(dir)</code>, <code>s.dst(dir)</code> inside them. Then every op case is three or four lines. Map each op to its direction first: <code>recv_client</code> and <code>send_upstream</code> belong to <code>.c2u</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: Proxy.handle (pumping &amp; half-close)</summary>
+              <div class="hint__body">
+                <ul>
+                  <li><code>startRecv</code>: <code>p.state = .receiving</code>, <code>prepRecv(sqe, s.src(dir), p.buf, 0, encode(op, slot))</code> with <code>op = recv_client</code> or <code>recv_upstream</code>, <code>inflight += 1</code>.</li>
+                  <li><code>startSend</code>: <code>p.state = .sending</code>, <code>prepSend(sqe, s.dst(dir), p.buf[p.sent..p.len], linux.MSG.NOSIGNAL, ...)</code>, <code>inflight += 1</code>.</li>
+                  <li>RECV CQE: <code>&lt; 0</code> means teardown. <code>== 0</code> means <code>.shutting_down</code>, <code>half_closes += 1</code>, <code>prepShutdown(sqe, s.dst(dir), linux.SHUT.WR, encode(shutdown_op, slot))</code>, <code>inflight += 1</code>. <code>&gt; 0</code> means <code>p.len = @intCast(res); p.sent = 0;</code> then <code>startSend</code>.</li>
+                  <li>SEND CQE: <code>&lt; 0</code> means teardown. <code>p.sent += @intCast(res)</code>. If <code>p.sent &lt; p.len</code>, <code>startSend</code> again (it sends <code>buf[sent..len]</code>). Otherwise add <code>p.len</code> to the right byte counter and <code>startRecv</code>.</li>
+                  <li>SHUTDOWN CQE: <code>pipe(dir).state = .done</code>. If both pipes are <code>.done</code>, teardown.</li>
+                </ul>
+                <p>Note that the SHUTDOWN for the <code>.c2u</code> pipe targets the <strong>upstream</strong> fd (<code>dst</code>): the client stopped talking, so you tell the upstream.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: Proxy.handle (pumping &amp; half-close)</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/proxy.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/proxy.zig (inside handle, after the .closing check)
+switch (d.op) {
+    .recv_client, .recv_upstream =&gt; {
+        const dir: Dir = if (d.op == .recv_client) .c2u else .u2c;
+        const p = s.pipe(dir);
+        if (cqe.res &lt; 0) return self.teardown(slot);
+        if (cqe.res == 0) {
+            // .shutting_down, half_closes += 1, SHUTDOWN(s.dst(dir), SHUT.WR), inflight += 1
+            return;
+        }
+        p.len = @intCast(cqe.res);
+        p.sent = 0;
+        try self.startSend(slot, dir);
+    },
+    .send_upstream, .send_client =&gt; {
+        // teardown on error; sent += res; resend remainder or count bytes + startRecv
+    },
+    .shutdown_upstream, .shutdown_client =&gt; {
+        // mark the pipe .done; if both done → teardown
+    },
+    // .connect handled above
+    else =&gt; unreachable,
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3><code>teardown</code></h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: teardown</summary>
+              <div class="hint__body">
+                <p>You need two functions. One <em>starts</em> the teardown, exactly once. The other <em>tries to finish</em> it, and gets called from every CQE that arrives while the session is <code>.closing</code>. Which of them is allowed to issue the CLOSEs?</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: teardown</summary>
+              <div class="hint__body">
+                <ul>
+                  <li><code>teardown(slot)</code>: if already <code>.closing</code>, return. Otherwise set <code>.closing</code>, call <code>linux.shutdown(fd, linux.SHUT.RDWR)</code> on both fds (ignore the return value: the socket may already be dead, or not connected yet), then call <code>finishTeardown(slot)</code>.</li>
+                  <li><code>finishTeardown(slot)</code>: return if <code>inflight != 0</code> or <code>close_issued</code>. Otherwise set <code>close_issued = true</code>, <code>closes_pending = 2</code>, and queue <code>prepClose</code> for both fds with <code>.close_client</code> / <code>.close_upstream</code>. Do <strong>not</strong> bump <code>inflight</code> for these.</li>
+                  <li>CLOSE CQE: set that fd to -1, <code>closes_pending -= 1</code>, and at 0 call <code>freeSession(slot)</code>.</li>
+                </ul>
+                <p>Teardown can also start with <code>inflight == 0</code>. For example, a CONNECT fails and that was the only op in flight. That's why <code>teardown</code> calls <code>finishTeardown</code> directly, instead of waiting for a CQE that will never come.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: teardown</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/proxy.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/proxy.zig (inside Proxy)
+fn teardown(self: *Proxy, slot: u32) Error!void {
+    const s = &amp;self.sessions[slot];
+    if (s.state == .closing) return;
+    s.state = .closing;
+    _ = linux.shutdown(s.client_fd, linux.SHUT.RDWR);
+    _ = linux.shutdown(s.upstream_fd, linux.SHUT.RDWR);
+    try self.finishTeardown(slot);
+}
+
+fn finishTeardown(self: *Proxy, slot: u32) Error!void {
+    const s = &amp;self.sessions[slot];
+    if (/* ops still in flight, or CLOSEs already issued */) return;
+    s.close_issued = true;
+    s.closes_pending = 2;
+    // two getSqeAuto + prepClose: client_fd → .close_client, upstream_fd → .close_upstream
+}
+
+fn freeSession(self: *Proxy, slot: u32) void {
+    // state = .free, fds = -1, free_slots.appendAssumeCapacity(slot), active -= 1, completed += 1
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section section--checkpoint" id="checkpoint">
+          <h2>Checkpoint</h2>
+          <p>Run the stage. Here's a real passing run (Docker Desktop, LinuxKit 6.5.11, aarch64; stages 00–05 trimmed for space):</p>
+
+          <div class="checkpoint-card">
+            <p class="checkpoint-card__label">Run the checkpoint</p>
+            <div class="checkpoint-card__command"><span class="term-prompt">$</span>./quest test 07</div>
+            <div class="checkpoint-card__passing">
+              <p>Passing looks like:</p>
+              <div class="terminal" role="region" aria-label="Example terminal output">
+                <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+                <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest test 07</span></span>
+<span class="term-line">Proxy Quest · 01-xray · stages 00..07 · docker (aarch64-linux-musl)</span>
+
+<span class="term-line">building test binaries...</span>
+
+<span class="term-line term-dim">   ⋮  (stages 00–05)</span>
+
+<span class="term-line">── stage 06 — Echo on the ring ──</span>
+<span class="term-line term-pass">  ✓ user_data encoding</span>
+<span class="term-line term-pass">  ✓ prepAccept / prepRecv / prepSend / prepClose fields</span>
+<span class="term-line term-pass">  ✓ echo one message</span>
+<span class="term-line term-pass">  ✓ echo 200 messages on one connection</span>
+<span class="term-line term-pass">  ✓ 8 concurrent clients</span>
+<span class="term-line term-pass">  ✓ 256 KiB payload survives short reads and writes</span>
+<span class="term-line term-pass">  ✓ clients that leave without a word, or with a reset</span>
+<span class="term-line term-pass">  ✓ connection slots are reused</span>
+
+<span class="term-line term-dim">  8 passed, 0 skipped, 0 failed</span>
+
+<span class="term-line">── stage 07 — The first reverse proxy ──</span>
+<span class="term-line term-pass">  ✓ user_data encoding and CONNECT / SHUTDOWN fields</span>
+<span class="term-line term-pass">  ✓ bytes flow client -&gt; upstream -&gt; client</span>
+<span class="term-line term-pass">  ✓ half-close is forwarded in both directions</span>
+<span class="term-line term-pass">  ✓ 1 MiB each way with backpressure</span>
+<span class="term-line term-pass">  ✓ 4 concurrent sessions</span>
+<span class="term-line term-pass">  ✓ upstream refuses: the client gets EOF and the session is cleaned up</span>
+<span class="term-line term-pass">  ✓ a client reset mid-stream does not kill the proxy (no SIGPIPE)</span>
+
+<span class="term-line term-dim">  7 passed, 0 skipped, 0 failed</span>
+
+<span class="term-line">Summary</span>
+<span class="term-line term-pass">  ✓ stage 00 — Zig 0.16 catch-up</span>
+<span class="term-line term-pass">  ✓ stage 01 — Hello, ring fd</span>
+<span class="term-line term-pass">  ✓ stage 02 — Mapping the rings</span>
+<span class="term-line term-pass">  ✓ stage 03 — First light: NOP</span>
+<span class="term-line term-pass">  ✓ stage 04 — Batching &amp; pressure</span>
+<span class="term-line term-pass">  ✓ stage 05 — Real I/O: files &amp; NVMe</span>
+<span class="term-line term-pass">  ✓ stage 06 — Echo on the ring</span>
+<span class="term-line term-pass">  ✓ stage 07 — The first reverse proxy</span>
+
+<span class="term-line">All stages up to 07 pass. Next: ./quest test 08</span></code></pre>
+              </div>
+            </div>
+            <div class="checkpoint-card__actions">
+              <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark stage complete</button>
+              <small>Marks this stage done on this device.</small>
+            </div>
+          </div>
+
+          <p>Before you start, the stubs stop you at the first unimplemented function:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest test 07</span></span>
+<span class="term-line term-dim">   ⋮</span>
+<span class="term-line">── stage 07 — The first reverse proxy ──</span>
+<span class="term-line term-fail">  ✗ user_data encoding and CONNECT / SHUTDOWN fields</span>
+<span class="term-line term-dim">      TODO(stage 07): proxy.encode: (session &lt;&lt; 8) | op</span>
+<span class="term-line term-dim">      This function is still a stub. Implement it (see the lesson and STAGES.md), then re-run.</span>
+<span class="term-line term-dim">   ⋮</span>
+<span class="term-line">Stage 07 needs work. Fix it and run ./quest test 07 again.</span></code></pre>
+          </div>
+
+          <p>Here are two real failures you might meet on the way. The first comes from treating EOF as an error and tearing down instead of forwarding the FIN:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line term-fail">  ✗ half-close is forwarded in both directions</span>
+<span class="term-line term-dim">      reply length: expected 102400, got 0</span>
+<span class="term-line term-dim">      hint: the upstream replies only after it sees EOF, so a short or empty reply usually means the half-close was not forwarded. When RECV from the client returns 0, do not end the session: SHUTDOWN(SHUT_WR) the upstream fd (half_closes += 1) and keep the upstream -&gt; client pipe running until the upstream's own EOF, then forward that one the same way</span></code></pre>
+          </div>
+
+          <p>If you never forward the client's EOF at all, the upstream never answers, and the client gives up first:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line term-fail">  ✗ half-close is forwarded in both directions</span>
+<span class="term-line term-dim">      client: reading the reply failed: Timeout</span>
+<span class="term-line term-dim">      hint: the upstream answers only after it sees EOF, and the client gives up after 5 s. When RECV from the client returns 0, do not end the session: SHUTDOWN(SHUT_WR) the upstream fd (half_closes += 1) and keep the upstream -&gt; client pipe running until the upstream's own EOF, then forward that one the same way</span>
+<span class="term-line term-dim">      TIMEOUT: still running after 10s.</span>
+<span class="term-line term-dim">      half-close hung: when RECV from the client returns 0, SHUTDOWN(SHUT_WR) the upstream (and vice versa); the upstream only answers after it sees EOF</span></code></pre>
+          </div>
+
+          <p>The second comes from forgetting <code>MSG.NOSIGNAL</code> on SEND:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line term-fail">  ✗ bytes flow client -&gt; upstream -&gt; client</span>
+<span class="term-line term-dim">      2 of 2 SEND SQEs were published without MSG.NOSIGNAL in rw_flags. Writing to a socket whose peer is gone then raises SIGPIPE, which kills the whole process</span></code></pre>
+          </div>
+
+          <h3>Try it for real</h3>
+          <p>Open a shell in the container (ports 8080 and 9000 are published to your Mac), start the stage 06 echo server as the upstream, and put your proxy in front of it:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest shell</span></span>
+<span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd"> xray echo --listen :9000 &amp;</span></span>
+<span class="term-line">echo listening on 0.0.0.0:9000</span>
+<span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd"> xray proxy --listen :8080 --upstream 127.0.0.1:9000 &amp;</span></span>
+<span class="term-line">proxy 0.0.0.0:8080 -&gt; 127.0.0.1:9000</span>
+<span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd"> printf "hello through the ring\n" | nc 127.0.0.1 8080</span></span>
+<span class="term-line">hello through the ring</span></code></pre>
+          </div>
+
+          <p>From your Mac, in another terminal, <code>curl</code> goes through two of your rings (proxy, then echo) and gets its own request echoed back. Add <code>--http0.9</code>, because the "response" isn't HTTP:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">curl -s --http0.9 -m 2 http://localhost:8080/</span></span>
+<span class="term-line">GET / HTTP/1.1</span>
+<span class="term-line">Host: localhost:8080</span>
+<span class="term-line">User-Agent: curl/8.7.1</span>
+<span class="term-line">Accept: */*</span>
+
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">echo $?</span></span>
+<span class="term-line">28</span></code></pre>
+          </div>
+
+          <p>Exit code 28 is curl's <em>timeout</em>, and it's a good half-close lesson in miniature. curl sent its request and kept its writing side open, waiting for a response that would end with EOF. The echo upstream waits for the client's EOF before it closes. Nobody sends a FIN, so nobody finishes, and both are behaving correctly. Your proxy forwards exactly what it's given, including that silence.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p><strong>macOS <code>nc</code> and stdin EOF.</strong> From the Mac side, <code>printf ... | nc localhost 8080</code> can exit before the reply arrives, depending on the flags (<code>-w</code> in particular). Keep stdin open briefly, e.g. <code>(printf 'hi\n'; sleep 1) | nc 127.0.0.1 8080</code>, or use the busybox <code>nc</code> inside the container, which half-closes on stdin EOF and waits for the reply.</p>
+          </aside>
+        </section>
+
+        <section class="section section--stretch" id="stretch-goal">
+          <h2>Stretch goal</h2>
+          <ol>
+            <li><strong>Watch the FINs.</strong> In the container, <code>apk add tcpdump</code>, then <code>tcpdump -i lo -n '(tcp port 8080 or tcp port 9000) and (tcp[tcpflags] &amp; (tcp-fin|tcp-rst) != 0)'</code> while you run the busybox <code>nc</code> example. You should see the client's FIN arrive on :8080, your SHUTDOWN's FIN leave toward :9000, the echo server's FIN come back, and the final FIN to the client, in the order of the half-close diagram.</li>
+            <li><strong>Prove the use-after-free is real.</strong> Temporarily make <code>teardown</code> free the slot right away (skip the <code>inflight == 0</code> wait) and run <code>./quest test 07</code> a few times. Watch for a <code>panic: integer overflow</code> on <code>inflight</code> (a late CQE landing on a recycled slot), cross-talk in <code>4 concurrent sessions</code>, or a hang. Then put it back. Some bugs are worth seeing once.</li>
+            <li><strong>Connection stats line.</strong> Add a <code>--stats</code> flag to <code>cmdProxy</code> in <code>src/main.zig</code> that prints <code>accepted / completed / rejected / upstream_failures / half_closes</code> on exit. Add a <code>--slots N</code> flag that sets <code>Options.max_sessions</code> (not to be confused with <code>--sessions</code>, which is <code>RunLimits.max_sessions</code>). Run with <code>--slots 1</code>, hold one <code>nc</code> open, connect a second, and confirm that <code>rejected</code> counts it.</li>
+            <li><strong>Think ahead to Project 2.</strong> Replace the synchronous <code>linux.shutdown(SHUT_RDWR)</code> in <code>teardown</code> with a SHUTDOWN SQE (through the ring). What changes in the <code>inflight</code> bookkeeping? Why is this still a socket-level hammer rather than a request-level scalpel? <code>IORING_OP_ASYNC_CANCEL</code> answers that question in Gremlin.</li>
+          </ol>
+        </section>
+
+        <section class="section section--reading" id="further-reading">
+          <h2>Further reading</h2>
+          <ul class="reading-list">
+            <li><strong>Man pages</strong>
+              <ul>
+                <li><code>io_uring_enter(2)</code>: the <code>IORING_OP_CONNECT</code> and <code>IORING_OP_SHUTDOWN</code> entries (CONNECT: "<code>addr</code> … <code>off</code> holds the length"; SHUTDOWN since 5.11, <code>how</code> in <code>len</code>)</li>
+                <li><code>io_uring_prep_connect(3)</code>, <code>io_uring_prep_shutdown(3)</code>: liburing's version of the same field mapping</li>
+                <li><code>shutdown(2)</code>: <code>SHUT_RD</code>, <code>SHUT_WR</code>, <code>SHUT_RDWR</code></li>
+                <li><code>send(2)</code>: <code>EPIPE</code>, SIGPIPE and <code>MSG_NOSIGNAL</code>; <code>recv(2)</code>: "a return value of 0 … the peer has performed an orderly shutdown"</li>
+                <li><code>connect(2)</code>: <code>ECONNREFUSED</code>, <code>EINPROGRESS</code> for non-blocking sockets</li>
+                <li><code>tcp(7)</code>: <code>SO_LINGER</code> and reset behaviour; <code>socket(7)</code>: <code>SO_LINGER</code>, <code>SO_RCVTIMEO</code> (what the harness uses for its 5 s client timeouts)</li>
+                <li><code>accept(2)</code>: why <code>ECONNABORTED</code>, <code>EMFILE</code> and <code>ENFILE</code> are "log and carry on" errors</li>
+              </ul>
+            </li>
+            <li><strong>Kernel source</strong> (any recent tree, e.g. <a href="https://elixir.bootlin.com/linux/v6.5/source" target="_blank" rel="noopener">https://elixir.bootlin.com/linux/v6.5/source</a>)
+              <ul>
+                <li><code>io_uring/net.c</code>: <code>io_connect_prep</code> (<code>addr_len = READ_ONCE(sqe-&gt;addr2)</code>) vs <code>io_accept_prep</code> (<code>addr_len</code> is a <em>user pointer</em>); <code>io_connect</code> (non-blocking attempt, <code>EINPROGRESS</code>, poll re-arm); <code>io_shutdown_prep</code> (<code>how = READ_ONCE(sqe-&gt;len)</code>, and <code>REQ_F_FORCE_ASYNC</code>, so it always runs on an io-wq worker); <code>io_send</code>/<code>io_recv</code></li>
+                <li><code>io_uring/poll.c</code>: <code>io_arm_poll_handler</code> / <code>io_poll_wake</code>, the "parked on the wait queue" mechanism behind FAST_POLL</li>
+                <li><code>net/ipv4/af_inet.c</code>: <code>inet_shutdown</code>, where <code>sk_shutdown</code> is set and <code>sk-&gt;sk_state_change(sk)</code> wakes the waiters</li>
+                <li><code>net/ipv4/tcp.c</code>: <code>tcp_shutdown</code> (sends the FIN), <code>tcp_recvmsg_locked</code> (returns 0 on <code>RCV_SHUTDOWN</code>)</li>
+                <li><code>net/core/stream.c</code>: <code>sk_stream_error</code>, where <code>EPIPE</code> becomes a SIGPIPE unless <code>MSG_NOSIGNAL</code> is set</li>
+                <li><code>net/ipv4/tcp_input.c</code>: <code>tcp_reset</code>, where an incoming RST becomes <code>ECONNRESET</code></li>
+              </ul>
+            </li>
+            <li><strong>Background</strong>
+              <ul>
+                <li>W. Richard Stevens, <em>UNIX Network Programming, Vol. 1</em>, §6.6 "shutdown Function": the classic half-close explanation</li>
+                <li>RFC 9293 (TCP), §3.6 "Closing a Connection"</li>
+                <li>Jens Axboe, <em>Efficient IO with io_uring</em>, <a href="https://kernel.dk/io_uring.pdf" target="_blank" rel="noopener">https://kernel.dk/io_uring.pdf</a></li>
+              </ul>
+            </li>
+            <li><strong>In this repo</strong>: <code>projects/01-xray/STAGES.md</code> (Stage 07 contract), <code>projects/01-xray/tests/harness.zig</code> (<code>Upstream</code> modes <code>echo</code>, <code>upper</code>, <code>reverse_on_eof</code>, <code>flood</code>; <code>closeReset</code> uses <code>SO_LINGER {1, 0}</code> to send a RST), <code>projects/01-xray/tests/runner.zig</code> (the SIGPIPE handler), <code>src/net.zig</code> (<code>socketTcp</code>, <code>Address.toSockaddr</code>).</li>
+          </ul>
+        </section>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Stage navigation">
+        <a class="stage-nav__link stage-nav__link--prev" href="06-echo-on-the-ring.html">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">Stage 06 · Echo on the ring</span>
+        </a>
+        <a class="stage-nav__link stage-nav__link--next" href="08-xray-vision.html">
+          <span class="stage-nav__dir">Next →</span>
+          <span class="stage-nav__title">Stage 08 · X-Ray vision</span>
+        </a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="../index.html">Course home</a></p>
+  </footer>
+</body>
+</html>

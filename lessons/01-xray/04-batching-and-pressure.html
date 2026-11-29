@@ -1,0 +1,693 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Stage 04 · Batching &amp; pressure — Proxy Quest</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/lesson.js" defer></script>
+</head>
+<body data-stage="01-xray/04">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="../index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="../index.html#project-01-xray">Project 1 · X-Ray</a></li>
+          <li aria-current="page">Stage 04</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Course stages">
+      <nav aria-label="Project 1 stages">
+        <p class="sidebar__title">Project 1 · X-Ray</p>
+        <ol class="stage-list">
+          <li class="stage-item" data-stage="01-xray/00"><a href="00-zig-catchup.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">00</span><span class="stage-name">Zig 0.16 catch-up</span></a></li>
+          <li class="stage-item" data-stage="01-xray/01"><a href="01-hello-ring-fd.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">01</span><span class="stage-name">Hello, ring fd</span></a></li>
+          <li class="stage-item" data-stage="01-xray/02"><a href="02-mapping-the-rings.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">02</span><span class="stage-name">Mapping the rings</span></a></li>
+          <li class="stage-item" data-stage="01-xray/03"><a href="03-first-light-nop.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">03</span><span class="stage-name">First light: NOP</span></a></li>
+          <li class="stage-item is-current" data-stage="01-xray/04"><a href="04-batching-and-pressure.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">04</span><span class="stage-name">Batching &amp; pressure</span></a></li>
+          <li class="stage-item" data-stage="01-xray/05"><a href="05-real-io-files-nvme.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">05</span><span class="stage-name">Real I/O: files &amp; NVMe</span></a></li>
+          <li class="stage-item" data-stage="01-xray/06"><a href="06-echo-on-the-ring.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">06</span><span class="stage-name">Echo on the ring</span></a></li>
+          <li class="stage-item" data-stage="01-xray/07"><a href="07-first-reverse-proxy.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">07</span><span class="stage-name">The first reverse proxy</span></a></li>
+          <li class="stage-item" data-stage="01-xray/08"><a href="08-xray-vision.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">08</span><span class="stage-name">X-Ray vision</span></a></li>
+        </ol>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">Stage 04</p>
+          <h1>Batching &amp; pressure</h1>
+          <p class="lead">Your ring works. One NOP goes in and one CQE comes out. Now ask the question that made io_uring worth inventing: <strong>what does each request cost, and how do you make it cheaper?</strong></p>
+          <p class="lesson-meta"><span>Project 1 · X-Ray</span><span class="meta-time">75–100 min</span></p>
+          <ul class="chips">
+            <li class="chip">to_submit / min_complete</li>
+            <li class="chip">IORING_ENTER_GETEVENTS</li>
+            <li class="chip">syscall amortisation</li>
+            <li class="chip">SQ full</li>
+            <li class="chip">CQ overflow backlog</li>
+            <li class="chip">IORING_FEAT_NODROP</li>
+          </ul>
+        </header>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+        <section class="section section--concept" id="concept">
+          <h2>Concept</h2>
+          <p>The answer is almost always "fewer syscalls". In this stage you'll measure it with your own ring: 100,000 NOPs one at a time, then in batches of 8, 32, 256. Then you'll push the ring until it runs out of room at both ends. On the SQ side you'll have more requests than slots. On the CQ side the kernel will have more completions than you have room for, and you'll see the kernel's quiet emergency mechanism, the <strong>overflow backlog</strong>, and the one syscall flag that gets those completions back.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Zig primer</p>
+            <p><a href="../primers/p5-comptime.html">Deep dive: comptime &amp; generics, typed helpers and reflection</a></p>
+          </aside>
+
+          <h3>What a syscall costs</h3>
+          <p><code>io_uring_enter</code> is a real syscall: a trap into EL1 on arm64 (<code>svc #0</code>), an fd lookup, the <code>uring_lock</code>, and a trip back out. In the Docker Desktop VM on Apple silicon, that round trip costs about <strong>400 ns</strong>. A NOP itself costs almost nothing, because the kernel only allocates a request, sets <code>res = 0</code> and posts a CQE. So with batch size 1 you're paying for the syscall, not the work.</p>
+
+          <p>Here are real <code>xray nop</code> runs on this course's reference ring (<code>./quest run</code>, which is a <strong>Debug</strong> build, on an M-series Mac):</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- nop --count 100000 --batch 1</span></span>
+<span class="term-line">100000 NOPs, batch 1: 100000 io_uring_enter calls, 475 ns/op</span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- nop --count 100000 --batch 2</span></span>
+<span class="term-line">100000 NOPs, batch 2: 50000 io_uring_enter calls, 282 ns/op</span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- nop --count 100000 --batch 4</span></span>
+<span class="term-line">100000 NOPs, batch 4: 25000 io_uring_enter calls, 186 ns/op</span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- nop --count 100000 --batch 8</span></span>
+<span class="term-line">100000 NOPs, batch 8: 12500 io_uring_enter calls, 140 ns/op</span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- nop --count 100000 --batch 16</span></span>
+<span class="term-line">100000 NOPs, batch 16: 6250 io_uring_enter calls, 111 ns/op</span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- nop --count 100000 --batch 32</span></span>
+<span class="term-line">100000 NOPs, batch 32: 3125 io_uring_enter calls, 101 ns/op</span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- nop --count 100000 --batch 64</span></span>
+<span class="term-line">100000 NOPs, batch 64: 1563 io_uring_enter calls, 86 ns/op</span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- nop --count 100000 --batch 128</span></span>
+<span class="term-line">100000 NOPs, batch 128: 782 io_uring_enter calls, 92 ns/op</span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- nop --count 100000 --batch 256</span></span>
+<span class="term-line">100000 NOPs, batch 256: 391 io_uring_enter calls, 82 ns/op</span></code></pre>
+          </div>
+
+          <p>The syscall count is exactly <code>ceil(count / batch)</code>: <code>1563 = ⌈100000 / 64⌉</code>. Your ring should match these counts <strong>exactly</strong>, and the tests check this (64 vs 8). The times will vary from run to run (batch 128 being slower than 64 above is just noise), but the shape will be the same:</p>
+
+          <pre class="diagram"> ns/op (Debug build)
+ 475 ┤█
+     │█
+ 282 ┤█ █
+ 186 ┤█ █ █
+ 140 ┤█ █ █ █
+ 111 ┤█ █ █ █ █
+ 101 ┤█ █ █ █ █ █
+  82 ┤█ █ █ █ █ █ █ █ █      ← floor: your own code (getSqe, prep, copy) + kernel per-op work
+     └┬─┬─┬─┬─┬─┬─┬─┬─┬─
+      1 2 4 8 16 32 64 128 256   batch</pre>
+
+          <p>A simple model fits the data surprisingly well:</p>
+
+          <pre class="diagram">  cost per op  ≈  c  +  S / B
+
+  S = syscall round trip, shared by the whole batch   ≈ 395 ns
+  c = per-op work (user + kernel), not shared          ≈  81 ns  (Debug)
+  B = batch size
+
+  check B = 8:   81 + 395/8 ≈ 130 ns    measured 140 ns</pre>
+
+          <p>Most of <code>c</code> is your own code compiled in <strong>Debug</strong>. Build the same ring with <code>-Doptimize=ReleaseFast</code> and run it directly (see Stretch goal):</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">for b in 1 8 32 256; do docker run --rm --security-opt seccomp=unconfined \</span></span>
+<span class="term-line">    -v "$PWD/zig-out/bin":/quest:ro alpine:3.20 /quest/xray nop --count 100000 --batch $b; done</span>
+<span class="term-line">100000 NOPs, batch 1: 100000 io_uring_enter calls, 421 ns/op</span>
+<span class="term-line">100000 NOPs, batch 8: 12500 io_uring_enter calls, 72 ns/op</span>
+<span class="term-line">100000 NOPs, batch 32: 3125 io_uring_enter calls, 36 ns/op</span>
+<span class="term-line">100000 NOPs, batch 256: 391 io_uring_enter calls, 23 ns/op</span></code></pre>
+          </div>
+
+          <p>At batch 1 the optimised build barely helps (421 vs 475 ns), because the syscall dominates and the compiler can't optimise the kernel. At batch 256 it's 3.5× faster (23 vs 82 ns), because what's left is your code. <strong>That's the reason io_uring exists: once the syscall is amortised, your own hot loop is the bottleneck, and you can fix that.</strong></p>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><strong>Under the hood: why the batch shares the cost.</strong> Inside <code>io_uring_enter</code>, the kernel takes <code>ctx-&gt;uring_lock</code> once, calls <code>io_submit_sqes(ctx, to_submit)</code>, which loops over SQEs with one <code>io_submit_state</code> (batched request allocation, batched completion flushing), then posts all the CQEs in one <code>__io_submit_flush_completions</code>, which does <strong>one</strong> <code>smp_store_release</code> of the CQ tail and one <code>io_commit_sqring</code> store of the SQ head for the whole batch. Entry, lock, fd lookup and exit are paid once per syscall, not once per SQE. Your side does the same: one release store of <code>*sq.tail</code> per flush and one release store of <code>*cq.head</code> per <code>copyCqes</code>.</p>
+          </aside>
+
+          <h3><code>io_uring_enter</code>'s three knobs</h3>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/sys.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/sys.zig (stage 01)
+pub fn enter(fd: fd_t, to_submit: u32, min_complete: u32, flags: u32) Error!u32</code></pre>
+          </figure>
+
+          <ul>
+            <li><strong><code>to_submit</code></strong>: "consume up to this many SQEs from the SQ." The kernel takes <code>min(to_submit, tail - cached_head)</code> (also clamped to <code>sq_entries</code>).</li>
+            <li><strong><code>min_complete</code></strong>: "don't return until this many CQEs are ready." It's <strong>ignored unless <code>IORING_ENTER_GETEVENTS</code> is set</strong>, and the kernel clamps it to <code>cq_entries</code>.</li>
+            <li><strong><code>IORING_ENTER_GETEVENTS</code></strong>: "do the completion side": run pending task_work, flush the CQ overflow backlog into the ring, then wait in <code>io_cqring_wait()</code> until <code>min_complete</code> CQEs are present.</li>
+          </ul>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th><code>to_submit</code></th><th><code>min_complete</code></th><th><code>GETEVENTS</code></th><th>the kernel...</th><th>your function</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>0</td><td>0</td><td>no</td><td>does nothing useful</td><td><strong>skip the syscall</strong></td></tr>
+                <tr><td>N</td><td>0</td><td>no</td><td>submits N, returns</td><td><code>submit()</code></td></tr>
+                <tr><td>N</td><td>M</td><td>yes</td><td>submits N, waits for M</td><td><code>submitAndWait(M)</code></td></tr>
+                <tr><td>0</td><td>M</td><td>yes</td><td>just waits for M</td><td><code>waitCqe()</code> with nothing pending</td></tr>
+                <tr><td>0</td><td>0</td><td>yes</td><td>flushes overflow and task_work, returns immediately</td><td><code>copyCqes</code> when the overflow flag is set</td></tr>
+                <tr><td>N</td><td>M</td><td><strong>no</strong></td><td>submits N, <strong>ignores M</strong>, returns</td><td>a bug</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>The last row is the classic mistake: you pass <code>min_complete = 8</code>, forget the flag, and get back immediately with an empty CQ. The first row is what the <code>submit with nothing to do makes no syscall</code> test checks. A syscall that does nothing costs the same ~400 ns as one that does a lot.</p>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong><code>min_complete</code> without <code>IORING_ENTER_GETEVENTS</code> is silently ignored.</strong> The kernel only reaches <code>io_cqring_wait()</code> inside <code>if (flags &amp; IORING_ENTER_GETEVENTS)</code>. If <code>submitAndWait(8)</code> returns and <code>cqReady()</code> is less than 8 with no overflow involved, check your flags first.</p>
+          </aside>
+
+          <h3>Accounting: three subtractions</h3>
+
+          <p>All three are wrapping subtractions of free-running counters, exactly like <code>ringUsed</code> from stage 03:</p>
+
+          <pre class="diagram">  SQ  ─────────┬─────────────────────┬───────────────────┬──────
+               │ published, waiting  │ handed out, not   │
+           *sq.head               *sq.tail          sq.sqe_tail
+           (acquire)             = sqe_head            (local)
+               ◀────────── sqPending() ────────────────▶
+               sqSpaceLeft() = entries - sqPending()
+
+  CQ  ─────────┬─────────────────────┬────────────────────────────
+               │ posted, unreaped    │ free for the kernel
+           *cq.head               *cq.tail
+            (yours)               (acquire)
+               ◀──── cqReady() ─────▶</pre>
+
+          <p><code>sqPending</code> counts from <code>sqe_tail</code>, not from the shared tail. An SQE you've handed out but not yet published still occupies a slot. If you counted only published SQEs, <code>getSqe</code> could hand that slot out a second time.</p>
+
+          <h3>SQ full</h3>
+
+          <p>An 8-entry SQ after 8 <code>getSqe</code> calls and no submit:</p>
+
+          <div class="memory-strip" role="img" aria-label="Eight SQ slots, all in use; head at slot 0, tail at 8 (wraps to slot 0)">
+            <p class="memory-strip__label">sq ring · 8 slots · head 0, tail 8</p>
+            <ol class="memory-strip__cells">
+              <li class="cell is-used"><span class="cell__index">0</span><span class="cell__value">sqe</span><span class="cell__mark cell__mark--head">head</span></li>
+              <li class="cell is-used"><span class="cell__index">1</span><span class="cell__value">sqe</span></li>
+              <li class="cell is-used"><span class="cell__index">2</span><span class="cell__value">sqe</span></li>
+              <li class="cell is-used"><span class="cell__index">3</span><span class="cell__value">sqe</span></li>
+              <li class="cell is-used"><span class="cell__index">4</span><span class="cell__value">sqe</span></li>
+              <li class="cell is-used"><span class="cell__index">5</span><span class="cell__value">sqe</span></li>
+              <li class="cell is-used"><span class="cell__index">6</span><span class="cell__value">sqe</span></li>
+              <li class="cell is-used"><span class="cell__index">7</span><span class="cell__value">sqe</span></li>
+            </ol>
+            <div class="memory-strip__legend"><span><i class="swatch swatch--used"></i> in flight</span><span><i class="swatch"></i> free</span></div>
+          </div>
+
+          <p>The 9th <code>getSqe</code> must return <code>null</code>. Handing out <code>sqes[8 &amp; 7] = sqes[0]</code> would overwrite an SQE the kernel hasn't read yet, and that SQE would silently become a different request. After <code>submitAndWait(8)</code> the kernel's <code>io_commit_sqring</code> moves <code>*sq.head</code> to 8, and all 8 slots are free again. Note that the CQEs are still waiting in the CQ: <strong>SQ space and CQ space are independent</strong>.</p>
+
+          <p><code>getSqeAuto</code> is the convenience wrapper most code wants: try <code>getSqe</code>. If the SQ is full, <code>submit()</code> (one syscall, which makes the kernel consume everything published) and try once more. Why can it still fail? Because "submit" doesn't guarantee "consumed". The kernel can stop early: <code>io_submit_sqes</code> breaks out on a request allocation failure (returning <code>-EAGAIN</code> if it consumed nothing), and with SQPOLL (Project 5) a kernel thread consumes at its own pace. That's when you return <code>error.SubmissionQueueFull</code> and let the caller decide what to do, rather than spinning.</p>
+
+          <pre class="diagram"> getSqeAuto × 6 on a 4-entry ring (test: "getSqeAuto submits when the SQ is full")
+
+  call  getSqe()   action                          enter_calls
+  1     slot 0     -                               0
+  2     slot 1     -                               0
+  3     slot 2     -                               0
+  4     slot 3     -                               0
+  5     null       submit(): flush 4, enter(4,0,0)  1   → kernel head = 4
+                   getSqe() → slot 0 (4 &amp; 3)
+  6     slot 1     -                               1</pre>
+
+          <h3>Batch reaping with <code>copyCqes</code></h3>
+
+          <p><code>peekCqe</code> + <code>cqeSeen</code> does one release store per CQE. <code>copyCqes(out, wait_nr)</code> reaps a whole batch: it copies <code>n = min(cqReady(), out.len)</code> CQEs <strong>by value</strong> into your buffer, indexing <code>cqes[(head +% i) &amp; mask]</code>, then advances the head <strong>once</strong> by <code>n</code>. Copying is what makes the single advance safe. After the head store the kernel may overwrite those slots, but you're holding copies.</p>
+
+          <p>The batch can wrap around the end of the CQE array, and indexing each element with <code>(head +% i) &amp; mask</code> takes care of that. Here is an 8-slot CQ with head at slot 6 and 4 ready, so the batch is slots 6, 7, 0, 1:</p>
+
+          <pre class="diagram">  slot:     0     1     2     3     4     5     6     7
+          [ C ] [ D ] [   ] [   ] [   ] [   ] [ A ] [ B ]
+                       ▲                       ▲
+                    tail (…10 &amp; 7 = 2)       head (…6 &amp; 7 = 6)
+
+  out[0..4] = A, B, C, D        (head+0)&amp;7=6, (head+1)&amp;7=7, (head+2)&amp;7=0, (head+3)&amp;7=1</pre>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong><code>out</code> can be smaller than what's ready.</strong> The test <code>copyCqes handles CQ wrap-around and small output buffers</code> reaps with <code>out: [3]Cqe</code> from a 4-entry ring (8 CQEs), 40 times over. Copy <code>min(ready, out.len)</code>, advance by exactly that, and leave the rest for the next call. Advancing by <code>ready</code> instead silently throws completions away.</p>
+          </aside>
+
+          <h3>CQ overflow: when completions have nowhere to go</h3>
+
+          <p><code>io_uring_setup</code> gives you <code>cq_entries = 2 × sq_entries</code> by default (stage 01). If you reap what you submit, that's plenty: at most <code>sq_entries</code> requests are in flight per submit. But nothing <strong>forces</strong> you to reap. Submit 4 NOPs three times on a 4-entry ring (8-slot CQ) without reaping, and the kernel has 12 completions and 8 slots.</p>
+
+          <p>What does the kernel do with completion #9? It depends on one feature bit.</p>
+
+          <p><strong>Before Linux 5.5 (no <code>IORING_FEAT_NODROP</code>)</strong> the CQE was dropped and <code>*cq.overflow</code> (the kernel's <code>rings-&gt;cq_overflow</code>) was incremented. Your request finished, but you'd never hear about it.</p>
+
+          <p><strong>Since 5.5, with <code>IORING_FEAT_NODROP</code></strong> (your stage 01 <code>features</code> line shows it), the kernel keeps the completion on a private list. Here is the path in Linux 6.5, <code>io_uring/io_uring.c</code>:</p>
+
+          <ol>
+            <li>Posting a CQE goes through <code>__io_get_cqe()</code>, which returns <code>NULL</code> when the ring is full. It <em>also</em> returns <code>NULL</code> whenever the overflow list is non-empty: <em>"Posting into the CQ when there are pending overflowed CQEs may break ordering guarantees [...] Force overflow the completion."</em> Once the backlog exists, every new CQE joins the back of it.</li>
+            <li>On <code>NULL</code>, <code>io_cqring_event_overflow()</code> <code>kmalloc</code>s an <code>io_overflow_cqe</code> (charged to your memory cgroup, <code>GFP_ATOMIC | __GFP_ACCOUNT</code>), fills in <code>user_data</code>/<code>res</code>/<code>flags</code>, and <code>list_add_tail</code>s it onto <code>ctx-&gt;cq_overflow_list</code>.</li>
+            <li>When that list goes from empty to non-empty, it sets the kernel-internal <code>IO_CHECK_CQ_OVERFLOW_BIT</code> and does <code>atomic_or(IORING_SQ_CQ_OVERFLOW, &amp;ctx-&gt;rings-&gt;sq_flags)</code>. <strong>That's the bit you can see</strong>, in the <em>SQ</em> ring's <code>flags</code> word (not the CQ ring).</li>
+            <li>The backlog is moved back into the CQ only by <code>__io_cqring_overflow_flush()</code>, which copies as many as fit and, once the list is empty, clears both bits (<code>atomic_andnot(IORING_SQ_CQ_OVERFLOW, ...)</code>).</li>
+            <li>On this non-SQPOLL path, the flush is called from <strong><code>io_cqring_wait()</code></strong>, and <code>io_uring_enter</code> only calls that <strong>if you pass <code>IORING_ENTER_GETEVENTS</code></strong>.</li>
+          </ol>
+
+          <pre class="diagram"> the "CQ overflow: with NODROP nothing is lost" test, 4-entry SQ, 8-entry CQ
+
+  submit #1   NOPs 0-3   → CQ [0 1 2 3 . . . .]          ready 4
+  submit #2   NOPs 4-7   → CQ [0 1 2 3 4 5 6 7]          ready 8   (full)
+  submit #3   NOPs 8-11  → CQ full → kmalloc ×4 → backlog: 8 → 9 → 10 → 11
+                           sq_flags |= IORING_SQ_CQ_OVERFLOW
+                           *cq.overflow == 0           (nothing *lost*)
+
+  copyCqes(out[3]) ×3    → 0 1 2 | 3 4 5 | 6 7        CQ empty, backlog still 4
+  copyCqes(out[3])       → ready == 0 &amp;&amp; overflow flag
+                           → submitAndWait(0) → enter(0, 0, GETEVENTS)
+                              → io_cqring_wait → __io_cqring_overflow_flush
+                              → CQ [8 9 10 11 ...], flag cleared
+                         → 8 9 10
+  copyCqes(out[3])       → 11                         all 12 in order ✓</pre>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>The backlog only comes back with <code>GETEVENTS</code>.</strong> Peeking at the CQ never brings it back: the kernel isn't running while you peek. A plain <code>submit()</code> with nothing to submit is skipped entirely (row 1 of the table). Even an <code>enter(N, 0, 0)</code> that submits doesn't flush it on this path. This is exactly what the test catches: <code>CQEs recovered: expected 12, got 8</code>. You need <em>both</em> halves: <code>copyCqes</code> must call into the kernel when nothing is ready but the flag is set, <strong>and</strong> <code>submitAndWait</code> must not skip the syscall when the flag is set, and must add <code>GETEVENTS</code> when it is.</p>
+          </aside>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p><strong><code>*cq.overflow</code> is a count of <em>dropped</em> CQEs, not backlogged ones.</strong> The name is historical, from before NODROP. With NODROP it only increases if the overflow <code>kmalloc</code> fails (<code>io_account_cq_overflow</code>). In that case the kernel also sets <code>IO_CHECK_CQ_DROPPED_BIT</code>, and your next waiting <code>io_uring_enter</code> fails with <strong><code>EBADR</code></strong>. io_uring_enter(2) describes this as <em>"extremely rare and indicates the machine is running critically low on memory."</em> The same man page documents <code>EBUSY</code> for overcommitting the CQ ("the application should wait for some completions and try again"). Our <code>sys.unwrap</code> maps <code>EBUSY</code> to <code>error.DeviceBusy</code>, and <code>EBADR</code> falls into <code>error.Unexpected</code>.</p>
+          </aside>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><strong>Under the hood: overflow is a pressure signal, not a feature.</strong> Each backlogged CQE is a separate kernel allocation and a linked-list node, taken under <code>completion_lock</code>, and it pushes every <em>later</em> CQE onto the slow path too (step 1 above), until you drain. A ring in steady overflow is slower than a ring with the right size. When <code>cqOverflowFlag()</code> shows up in your stage 08 X-Ray view, the fix is to reap more often or to size the CQ up front with <code>InitOptions{ .cq_entries = ... }</code> (<code>IORING_SETUP_CQSIZE</code>, stage 02), not to depend on NODROP. In Project 3, multishot RECV makes one SQE produce <em>many</em> CQEs, and then the 2× rule no longer protects you at all.</p>
+          </aside>
+        </section>
+
+        <section class="section section--goal" id="goal">
+          <h2>Goal</h2>
+          <ul>
+            <li><code>sqPending</code>, <code>sqSpaceLeft</code>, <code>cqReady</code> and <code>cqOverflowFlag</code> report ring occupancy without making a syscall.</li>
+            <li>The 9th <code>getSqe</code> on an 8-ring returns <code>null</code>, and <code>getSqeAuto</code> turns "full" into exactly one <code>io_uring_enter</code>.</li>
+            <li>64 NOPs cost exactly 64 syscalls one by one and exactly <strong>8</strong> in batches of 8, and an idle <code>submit()</code> costs <strong>0</strong>.</li>
+            <li><code>copyCqes</code> reaps in order across the wrap, into buffers of any size.</li>
+            <li>12 completions pushed into an 8-slot CQ all come back, in order, with <code>*cq.overflow == 0</code>.</li>
+          </ul>
+          <p><code>./quest test 04</code> goes green, and <code>./quest run -- nop</code> reproduces the syscall counts above.</p>
+        </section>
+
+        <section class="section section--task" id="your-task">
+          <h2>Your task</h2>
+          <p>All in <strong><code>projects/01-xray/src/ring.zig</code></strong>. Tests: <code>projects/01-xray/tests/stage04.zig</code>.</p>
+
+          <h3>1. <code>Ring.sqPending</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn sqPending(self: *Ring) u32</code></pre>
+          </figure>
+          <p><code>sqe_tail -% acquire(*sq.head)</code>: SQEs handed out that the kernel hasn't consumed, whether or not they've been flushed. <strong>Test:</strong> <code>getSqe returns null when the SQ is full</code> (8 after eight <code>getSqe</code>s, 0 after <code>submitAndWait(8)</code>).</p>
+
+          <h3>2. <code>Ring.sqSpaceLeft</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn sqSpaceLeft(self: *Ring) u32</code></pre>
+          </figure>
+          <p><code>entries - sqPending()</code>. <strong>Test:</strong> same test, 8 on a fresh ring, 0 when full, 8 again after submitting.</p>
+
+          <h3>3. <code>Ring.cqReady</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn cqReady(self: *Ring) u32</code></pre>
+          </figure>
+          <p><code>acquire(*cq.tail) -% *cq.head</code>. <strong>Tests:</strong> <code>a batch of 8 NOPs costs one io_uring_enter</code> (<code>cqReady() == 8</code>), <code>copyCqes reaps a whole batch in order</code> (0 after the copy).</p>
+
+          <h3>4. <code>Ring.cqOverflowFlag</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn cqOverflowFlag(self: *Ring) bool</code></pre>
+          </figure>
+          <p>Acquire-load <code>*sq.flags</code>, test <code>linux.IORING_SQ_CQ_OVERFLOW</code>. If you wrote it in stage 03 as recommended, you're done. <strong>Test:</strong> <code>CQ overflow: with NODROP nothing is lost</code> (set with 12 unreaped CQEs, clear after draining).</p>
+
+          <h3>5. Revisit <code>Ring.submitAndWait</code></h3>
+          <p>No new code if you followed stage 03 exactly, but this is where it gets tested:</p>
+          <ul>
+            <li><code>enter_calls += 1</code> per <code>io_uring_enter</code>, including EINTR retries. <strong>Tests:</strong> <code>a batch of 8 NOPs costs one io_uring_enter</code> (delta 1), <code>batching: 64 NOPs one-by-one vs in batches of 8</code> (64 and 8).</li>
+            <li>No syscall when <code>to_submit == 0</code>, <code>wait_nr == 0</code> and the overflow flag is clear. <strong>Test:</strong> <code>submit with nothing to do makes no syscall</code> (delta 0).</li>
+            <li>When the overflow flag is set: don't skip, and set <code>IORING_ENTER_GETEVENTS</code> even if <code>wait_nr == 0</code>. <strong>Test:</strong> the overflow test.</li>
+          </ul>
+
+          <h3>6. <code>Ring.getSqeAuto</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn getSqeAuto(self: *Ring) (sys.Error || error{SubmissionQueueFull})!*Sqe</code></pre>
+          </figure>
+          <p><code>getSqe()</code>. If that's <code>null</code>, <code>submit()</code> once and <code>getSqe()</code> again. If it's still <code>null</code>, return <code>error.SubmissionQueueFull</code>. <strong>Test:</strong> <code>getSqeAuto submits when the SQ is full</code> (6 calls on a 4-ring cost exactly <strong>1</strong> enter, and all 6 <code>user_data</code>s come back in order).</p>
+
+          <h3>7. <code>Ring.copyCqes</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn copyCqes(self: *Ring, out: []Cqe, wait_nr: u32) sys.Error!u32</code></pre>
+          </figure>
+          <ol>
+            <li><code>ready = cqReady()</code>. If <code>ready &lt; wait_nr</code>, <strong>or</strong> <code>ready == 0</code> and the overflow flag is set, call <code>submitAndWait(wait_nr)</code> and re-read <code>ready</code>.</li>
+            <li><code>n = min(ready, out.len)</code>. Copy <code>cqes[(head +% i) &amp; mask]</code> into <code>out[i]</code> for <code>i in 0..n</code>, calling <code>observer.on_complete</code> for each copied CQE (if set).</li>
+            <li><code>cqAdvance(n)</code> <strong>once</strong>. Return <code>n</code>.</li>
+          </ol>
+          <p><strong>Tests:</strong> <code>copyCqes reaps a whole batch in order</code> (user_data 100..107, cq head 8), <code>copyCqes handles CQ wrap-around and small output buffers</code> (40 NOPs, <code>out</code> of 3, strict order), <code>copyCqes(out, wait_nr) waits for wait_nr completions</code> (4 unsubmitted SQEs, <code>wait_nr = 4</code>, must submit and wait itself, 5 s watchdog), and the overflow test.</p>
+        </section>
+
+        <section class="section section--hints" id="hints">
+          <h2>Hints</h2>
+
+          <h3><code>sqPending</code>, <code>sqSpaceLeft</code>, <code>cqReady</code></h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: sqPending, sqSpaceLeft, cqReady</summary>
+              <div class="hint__body">
+                <p>Each is one line built from <code>ringUsed</code> and one acquire load. The only real question is which counter is the "head" and which is the "tail" in each case, and which of them the kernel owns.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: sqPending, sqSpaceLeft, cqReady</summary>
+              <div class="hint__body">
+                <ul>
+                  <li><code>sqPending</code>: <code>ringUsed(acquire(sq.head), self.sq.sqe_tail)</code>. Use the <strong>local</strong> <code>sqe_tail</code>, not <code>*sq.tail</code>.</li>
+                  <li><code>sqSpaceLeft</code>: <code>self.sq.entries - self.sqPending()</code>. This can't underflow, because <code>getSqe</code> never lets pending exceed <code>entries</code>.</li>
+                  <li><code>cqReady</code>: <code>ringUsed(self.cq.head.*, acquire(cq.tail))</code>.</li>
+                </ul>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: sqPending, sqSpaceLeft, cqReady</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/ring.zig
+pub fn sqPending(self: *Ring) u32 {
+    return ringUsed(@atomicLoad(u32, self.sq.head, .acquire), /* local tail */);
+}
+pub fn cqReady(self: *Ring) u32 {
+    return ringUsed(/* your head, plain */, @atomicLoad(u32, self.cq.tail, .acquire));
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3><code>getSqeAuto</code></h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: getSqeAuto</summary>
+              <div class="hint__body">
+                <p>You have <code>getSqe</code> (which never blocks) and <code>submit</code> (which frees SQ slots). Try once, make room once, try once more. Don't loop: a loop that spins on a ring the kernel isn't draining is a hang.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: getSqeAuto</summary>
+              <div class="hint__body">
+                <p><code>if (self.getSqe()) |sqe| return sqe;</code> then <code>_ = try self.submit();</code> then <code>return self.getSqe() orelse error.SubmissionQueueFull;</code>. The return type <code>(sys.Error || error{SubmissionQueueFull})!*Sqe</code> already lets <code>try</code> pass <code>submit</code>'s errors through.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: getSqeAuto</summary>
+              <div class="hint__body">
+                <p>Hint 2 is the whole function: three statements. If the test reports <code>enter_calls after 6 getSqeAuto on a 4-entry ring</code> as 0, your <code>submit()</code> isn't entering the kernel (look at the early-out in <code>submitAndWait</code>). If it reports 2 or more, you're submitting on every call instead of only when <code>getSqe</code> fails.</p>
+              </div>
+            </details>
+          </div>
+
+          <h3><code>copyCqes</code></h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: copyCqes</summary>
+              <div class="hint__body">
+                <p>Split it into a "should I enter the kernel first?" decision and a plain copy loop. The decision has two triggers, and the overflow test is about the second one.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: copyCqes</summary>
+              <div class="hint__body">
+                <ol>
+                  <li><code>var ready = self.cqReady();</code></li>
+                  <li><code>if (ready &lt; wait_nr or (ready == 0 and self.cqOverflowFlag()))</code>, then <code>_ = try self.submitAndWait(wait_nr);</code> and <code>ready = self.cqReady();</code>. With <code>wait_nr == 0</code> and the flag set, <code>submitAndWait</code> makes <code>enter(…, 0, GETEVENTS)</code>, which flushes the backlog.</li>
+                  <li><code>const n: u32 = @intCast(@min(ready, out.len));</code>, and read <code>head = self.cq.head.*</code> once.</li>
+                  <li><code>for (0..n) |i|</code>: <code>out[i] = self.cq.cqes[(head +% @as(u32, @intCast(i))) &amp; self.cq.mask];</code>, then call the observer with <code>&amp;out[i]</code> (your copy). Get <code>now</code> once before the loop, and only if an observer is set.</li>
+                  <li><code>self.cqAdvance(n);</code> and <code>return n;</code>.</li>
+                </ol>
+                <p>Why only when <code>ready == 0</code>? If CQEs are ready, drain those first. The flush can only move backlog entries into <strong>free</strong> slots (<code>__io_cqring_overflow_flush</code> returns early when the ring is full), so entering the kernel while the CQ is still full is a wasted syscall.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: copyCqes</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/ring.zig
+pub fn copyCqes(self: *Ring, out: []Cqe, wait_nr: u32) sys.Error!u32 {
+    var ready = self.cqReady();
+    if (ready &lt; wait_nr or (/* empty but the kernel holds a backlog */)) {
+        _ = try self.submitAndWait(wait_nr);
+        ready = self.cqReady();
+    }
+    const n: u32 = @intCast(@min(ready, out.len));
+    const head = self.cq.head.*;
+    const now = if (self.observer != null) sys.nowNs() else 0;
+    for (0..n) |i| {
+        out[i] = self.cq.cqes[/* (head + i) wrapping, then masked */];
+        if (self.observer) |o| o.on_complete(o.ctx, &amp;out[i], now);
+    }
+    self.cqAdvance(n);
+    return n;
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3><code>submitAndWait</code>'s overflow path</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: submitAndWait's overflow path</summary>
+              <div class="hint__body">
+                <p>Look at the early-out and the flags line. Which one would keep a ring with an empty CQ, an empty SQ and a full backlog from ever entering the kernel?</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: submitAndWait's overflow path</summary>
+              <div class="hint__body">
+                <p>Read <code>const overflow = self.cqOverflowFlag();</code> right after <code>flushSq()</code>. Add <code>and !overflow</code> to the early-out condition, and <code>or overflow</code> to the GETEVENTS condition. Two small changes, and the backlog can drain.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: submitAndWait's overflow path</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig (inside submitAndWait)</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/ring.zig (inside submitAndWait)
+if (to_submit == 0 and wait_nr == 0 and !overflow) return 0;
+var flags: u32 = 0;
+if (wait_nr &gt; 0 or overflow) flags |= linux.IORING_ENTER_GETEVENTS;</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section section--checkpoint" id="checkpoint">
+          <h2>Checkpoint</h2>
+
+          <h3>The stub</h3>
+          <p>With stage 03 done, stage 04 stops at its first TODO:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest test 04</span></span>
+<span class="term-line">...</span>
+<span class="term-line">── stage 04 — Batching &amp; pressure ──</span>
+<span class="term-line term-fail">  ✗ getSqe returns null when the SQ is full</span>
+<span class="term-line term-dim">      TODO(stage 04): Ring.sqSpaceLeft: entries - sqPending()</span>
+<span class="term-line term-dim">      This function is still a stub. Implement it (see the lesson and STAGES.md), then re-run.</span>
+
+
+<span class="term-line">Summary</span>
+<span class="term-line term-pass">  ✓ stage 00 — Zig 0.16 catch-up</span>
+<span class="term-line term-pass">  ✓ stage 01 — Hello, ring fd</span>
+<span class="term-line term-pass">  ✓ stage 02 — Mapping the rings</span>
+<span class="term-line term-pass">  ✓ stage 03 — First light: NOP</span>
+<span class="term-line term-fail">  ✗ stage 04 — Batching &amp; pressure</span>
+
+<span class="term-line">Stage 04 needs work. Fix it and run ./quest test 04 again.</span></code></pre>
+          </div>
+
+          <h3>The overflow trap</h3>
+          <p>Here is what you get when everything works except the overflow path, which is the most common last bug in this stage:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest test 04</span></span>
+<span class="term-line">...</span>
+<span class="term-line">── stage 04 — Batching &amp; pressure ──</span>
+<span class="term-line term-pass">  ✓ getSqe returns null when the SQ is full</span>
+<span class="term-line term-pass">  ✓ a batch of 8 NOPs costs one io_uring_enter</span>
+<span class="term-line term-pass">  ✓ submit with nothing to do makes no syscall</span>
+<span class="term-line term-pass">  ✓ copyCqes reaps a whole batch in order</span>
+<span class="term-line term-pass">  ✓ copyCqes handles CQ wrap-around and small output buffers</span>
+<span class="term-line term-pass">  ✓ copyCqes(out, wait_nr) waits for wait_nr completions</span>
+<span class="term-line term-pass">  ✓ getSqeAuto submits when the SQ is full</span>
+<span class="term-line term-pass">  ✓ batching: 64 NOPs one-by-one vs in batches of 8</span>
+<span class="term-line term-fail">  ✗ CQ overflow: with NODROP nothing is lost</span>
+<span class="term-line term-dim">      CQEs recovered: expected 12, got 8</span>
+<span class="term-line term-dim">      hint: after the CQ drains, the 4 overflowed CQEs only come back if you io_uring_enter with IORING_ENTER_GETEVENTS: copyCqes must do that when nothing is ready but cqOverflowFlag() is set</span>
+
+<span class="term-line term-dim">  8 passed, 0 skipped, 1 failed</span></code></pre>
+          </div>
+
+          <p>Eight came back, the four in the kernel's backlog never did, and the overflow flag is still set.</p>
+
+          <h3>Passing</h3>
+
+          <div class="checkpoint-card">
+            <p class="checkpoint-card__label">Run the checkpoint</p>
+            <div class="checkpoint-card__command"><span class="term-prompt">$</span>./quest test 04</div>
+            <div class="checkpoint-card__passing">
+              <p>Passing looks like:</p>
+              <div class="terminal" role="region" aria-label="Example terminal output">
+                <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+                <pre><code><span class="term-line">Proxy Quest · 01-xray · stages 00..04 · docker (aarch64-linux-musl)</span>
+
+<span class="term-line">building test binaries...</span>
+<span class="term-line">...</span>
+<span class="term-line">── stage 04 — Batching &amp; pressure ──</span>
+<span class="term-line term-pass">  ✓ getSqe returns null when the SQ is full</span>
+<span class="term-line term-pass">  ✓ a batch of 8 NOPs costs one io_uring_enter</span>
+<span class="term-line term-pass">  ✓ submit with nothing to do makes no syscall</span>
+<span class="term-line term-pass">  ✓ copyCqes reaps a whole batch in order</span>
+<span class="term-line term-pass">  ✓ copyCqes handles CQ wrap-around and small output buffers</span>
+<span class="term-line term-pass">  ✓ copyCqes(out, wait_nr) waits for wait_nr completions</span>
+<span class="term-line term-pass">  ✓ getSqeAuto submits when the SQ is full</span>
+<span class="term-line term-pass">  ✓ batching: 64 NOPs one-by-one vs in batches of 8</span>
+<span class="term-line term-pass">  ✓ CQ overflow: with NODROP nothing is lost</span>
+
+<span class="term-line term-dim">  9 passed, 0 skipped, 0 failed</span>
+
+<span class="term-line">Summary</span>
+<span class="term-line term-pass">  ✓ stage 00 — Zig 0.16 catch-up</span>
+<span class="term-line term-pass">  ✓ stage 01 — Hello, ring fd</span>
+<span class="term-line term-pass">  ✓ stage 02 — Mapping the rings</span>
+<span class="term-line term-pass">  ✓ stage 03 — First light: NOP</span>
+<span class="term-line term-pass">  ✓ stage 04 — Batching &amp; pressure</span>
+
+<span class="term-line">All stages up to 04 pass. Next: ./quest test 05</span></code></pre>
+              </div>
+            </div>
+            <div class="checkpoint-card__actions">
+              <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark stage complete</button>
+              <small>Marks this stage done on this device.</small>
+            </div>
+          </div>
+
+          <h3>Now measure your own ring</h3>
+          <p><code>xray nop</code> (in <code>src/main.zig</code>, pre-supplied) creates a ring with <code>max(batch, 8)</code> entries, then loops: <code>getSqe</code> + <code>prepNop</code> × batch, one <code>submitAndWait(batch)</code>, then <code>copyCqes(&amp;cqes, 0)</code> until the batch is reaped. It prints <code>enter_calls</code> and the time per op:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- nop</span></span>
+<span class="term-line">100000 NOPs, batch 1: 100000 io_uring_enter calls, 409 ns/op</span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- nop --count 100000 --batch 32</span></span>
+<span class="term-line">100000 NOPs, batch 32: 3125 io_uring_enter calls, 101 ns/op</span>
+<span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- nop --count 100000 --batch 256</span></span>
+<span class="term-line">100000 NOPs, batch 256: 391 io_uring_enter calls, 82 ns/op</span></code></pre>
+          </div>
+
+          <p>The syscall counts must match exactly. Your times won't, but the 4–5× drop from batch 1 to batch 32 should be there. If batch 32 shows <strong>more</strong> than 3125 calls, something is entering the kernel when it doesn't need to: most likely <code>copyCqes</code> calling <code>submitAndWait</code> while CQEs are already ready.</p>
+        </section>
+
+        <section class="section section--stretch" id="stretch-goal">
+          <h2>Stretch goal</h2>
+          <ol>
+            <li>
+              <p><strong>Measure an optimised build.</strong> <code>./quest run</code> builds in Debug. Add <code>-O ReleaseFast</code> (or set <code>QUEST_OPTIMIZE=ReleaseFast</code>) to build the CLI optimised:</p>
+
+              <div class="terminal" role="region" aria-label="Example terminal output">
+                <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+                <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -O ReleaseFast -- nop --count 100000 --batch 256</span></span>
+<span class="term-line">building xray with -Doptimize=ReleaseFast</span>
+<span class="term-line">100000 NOPs, batch 256: 391 io_uring_enter calls, 23 ns/op</span></code></pre>
+              </div>
+
+              <p>Fit <code>c + S/B</code> to your numbers. Did <code>S</code> change between Debug and ReleaseFast? (It shouldn't: it's kernel time.)</p>
+            </li>
+            <li><strong>Starve the CQ on purpose.</strong> On <code>Ring.init(4, .{})</code>, submit 4 NOPs 100 times without reaping, then drain with <code>copyCqes</code>. Do all 400 come back? Watch <code>cqOverflowFlag()</code> and <code>*cq.overflow</code>. Then repeat with <code>Ring.init(4, .{ .cq_entries = 512 })</code> and confirm the flag never sets.</li>
+            <li><strong>One syscall per loop.</strong> <code>xray nop</code> makes one <code>io_uring_enter</code> per batch, which both submits <em>and</em> waits. Write a variant that pipelines: publish batch k+1 <em>before</em> reaping batch k, so each <code>submitAndWait</code> submits new work and waits for old work. Does it beat plain batching for NOPs? (Hint: NOPs complete inline, so think about why it can't.) Keep the idea for stage 05, where completions really are asynchronous.</li>
+            <li><strong>Read the kernel's side of a full SQ.</strong> Find <code>io_sqring_full()</code> in <code>io_uring/io_uring.h</code> and its caller, <code>io_uring_poll()</code> in <code>io_uring/io_uring.c</code>. What does it mean for an io_uring fd to be <em>writable</em> (<code>EPOLLOUT</code>) in <code>poll(2)</code>/<code>epoll</code>, and what's the readable (<code>EPOLLIN</code>) condition next to it?</li>
+          </ol>
+        </section>
+
+        <section class="section section--reading" id="further-reading">
+          <h2>Further reading</h2>
+          <ul class="reading-list">
+            <li><strong>Kernel source</strong> (v6.5, <a href="https://github.com/torvalds/linux/tree/v6.5/io_uring" target="_blank" rel="noopener">https://github.com/torvalds/linux/tree/v6.5/io_uring</a>):
+              <ul>
+                <li><code>io_uring/io_uring.c</code>: <code>SYSCALL_DEFINE6(io_uring_enter, ...)</code> (where <code>IORING_ENTER_GETEVENTS</code> leads to <code>io_cqring_wait</code>, and <code>min_complete</code> is clamped to <code>cq_entries</code>), <code>io_cqring_wait</code> (<code>io_cqring_overflow_flush</code> before checking <code>min_events</code>; <code>-EBADR</code> on <code>IO_CHECK_CQ_DROPPED_BIT</code>), <code>__io_get_cqe</code> (the "force overflow" ordering rule), <code>io_cqring_event_overflow</code>, <code>__io_cqring_overflow_flush</code>, <code>io_account_cq_overflow</code>, <code>__io_submit_flush_completions</code>, <code>io_submit_sqes</code>.</li>
+                <li><code>io_uring/io_uring.h</code>: <code>io_sqring_entries</code>, <code>io_sqring_full</code>, <code>io_commit_cqring</code>.</li>
+                <li><code>include/uapi/linux/io_uring.h</code>: <code>IORING_ENTER_GETEVENTS</code>, <code>IORING_SQ_CQ_OVERFLOW</code>, <code>IORING_FEAT_NODROP</code>, <code>IORING_SETUP_CQSIZE</code>.</li>
+              </ul>
+            </li>
+            <li><strong>Man pages</strong>: io_uring_enter(2) (<code>to_submit</code>, <code>min_complete</code>, <code>GETEVENTS</code>, and the <code>EBUSY</code> and <code>EBADR</code> entries), io_uring_setup(2) (<code>IORING_FEAT_NODROP</code>, <code>IORING_SETUP_CQSIZE</code>, <code>cq_entries</code>), io_uring(7). From liburing: io_uring_peek_batch_cqe(3), io_uring_cq_has_overflow(3), io_uring_sq_space_left(3), io_uring_cq_ready(3).</li>
+            <li><strong>liburing</strong>: <code>src/queue.c</code>, especially <code>cq_ring_needs_flush</code> and the <code>IORING_ENTER_GETEVENTS</code> handling in <code>_io_uring_get_cqe</code> / <code>io_uring_peek_batch_cqe</code>, which does the same "flush the backlog when empty" step as your <code>copyCqes</code>.</li>
+            <li><strong>Zig std</strong> (<code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/os/linux/IoUring.zig</code>): <code>copy_cqes</code>, <code>cq_ring_needs_flush</code>, <code>sq_ready</code>, <code>cq_ready</code>. Compare with your versions after you pass. Note that the std uses <code>.unordered</code> loads for <code>sq.flags</code> where this course uses <code>.acquire</code>, and think about whether that matters for a flag that only triggers a syscall.</li>
+            <li><strong>Background</strong>: Jens Axboe, <em>Efficient IO with io_uring</em> (<a href="https://kernel.dk/io_uring.pdf" target="_blank" rel="noopener">kernel.dk/io_uring.pdf</a>), the sections on the ring layout and on what happens when the CQ ring overflows (this paper predates NODROP, so it describes the old "drop and count" behaviour).</li>
+            <li><strong>In this repo</strong>: <code>projects/01-xray/STAGES.md</code> (Stage 04 contract), <code>src/main.zig</code> (<code>cmdNop</code>), <code>tests/stage04.zig</code>.</li>
+          </ul>
+        </section>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Stage navigation">
+        <a class="stage-nav__link stage-nav__link--prev" href="03-first-light-nop.html">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">Stage 03 · First light: NOP</span>
+        </a>
+        <a class="stage-nav__link stage-nav__link--next" href="05-real-io-files-nvme.html">
+          <span class="stage-nav__dir">Next →</span>
+          <span class="stage-nav__title">Stage 05 · Real I/O: files &amp; NVMe</span>
+        </a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="../index.html">Course home</a></p>
+  </footer>
+</body>
+</html>

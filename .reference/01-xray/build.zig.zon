@@ -1,0 +1,13 @@
+.{
+    .name = .xray,
+    .version = "0.1.0",
+    .fingerprint = 0x8d85782f9bca77cd,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "tests",
+    },
+}

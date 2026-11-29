@@ -1,0 +1,741 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>P8 · Packed structs &amp; bit tricks — Proxy Quest</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/lesson.js" defer></script>
+</head>
+<body data-stage="primers/p8">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="../index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="../index.html">Zig Primers</a></li>
+          <li aria-current="page">P8</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Course stages">
+      <nav aria-label="Zig primers">
+        <p class="sidebar__title">ZIG PRIMERS</p>
+        <ol class="stage-list">
+          <li class="stage-item" data-stage="primers/p1"><a href="p1-interfaces.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P1</span><span class="stage-name">Interfaces</span></a></li>
+          <li class="stage-item" data-stage="primers/p2"><a href="p2-errors.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P2</span><span class="stage-name">Errors in depth</span></a></li>
+          <li class="stage-item" data-stage="primers/p3"><a href="p3-pointers-layout.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P3</span><span class="stage-name">Pointers &amp; layout</span></a></li>
+          <li class="stage-item" data-stage="primers/p4"><a href="p4-atomics.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P4</span><span class="stage-name">Atomics &amp; memory model</span></a></li>
+          <li class="stage-item" data-stage="primers/p5"><a href="p5-comptime.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P5</span><span class="stage-name">comptime &amp; generics</span></a></li>
+          <li class="stage-item" data-stage="primers/p6"><a href="p6-allocators.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P6</span><span class="stage-name">Allocators</span></a></li>
+          <li class="stage-item" data-stage="primers/p7"><a href="p7-async-io.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P7</span><span class="stage-name">Async I/O (std.Io)</span></a></li>
+          <li class="stage-item is-current" data-stage="primers/p8"><a href="p8-packed-bits.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P8</span><span class="stage-name">Packed structs &amp; bits</span></a></li>
+        </ol>
+        <p><a href="../01-xray/00-zig-catchup.html">← Back to Project 1 · X-Ray</a></p>
+        <p><a href="../index.html">Course home</a></p>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">PRIMER P8</p>
+          <h1>Packed structs &amp; bit tricks</h1>
+          <p class="lead">io_uring speaks in bits. Every SQE carries a 64-bit <code>user_data</code> that comes back untouched in its CQE, and that is your only way to know <em>which</em> operation just finished. Feature flags (<code>IORING_FEAT_*</code>), SQE flags (<code>IOSQE_*</code>) and CQE flags (<code>IORING_CQE_F_*</code>) are all bitmasks. In stage 08 you bucket latencies by their highest set bit.</p>
+          <p class="lesson-meta"><span>Zig Primers · P8</span><span class="meta-time">~18 min</span></p>
+          <ul class="chips">
+            <li class="chip">packed struct(uN)</li>
+            <li class="chip">@bitCast</li>
+            <li class="chip">user_data encoding</li>
+            <li class="chip">@truncate / @intCast / std.math.cast</li>
+            <li class="chip">@clz / @ctz / @popCount</li>
+            <li class="chip">flag sets</li>
+          </ul>
+          <p class="lesson-meta"><span>Used in:</span>
+            <a href="../01-xray/01-hello-ring-fd.html">Stage 01 · Hello, ring fd</a>,
+            <a href="../01-xray/03-first-light-nop.html">Stage 03 · First light: NOP</a>,
+            <a href="../01-xray/06-echo-on-the-ring.html">Stage 06 · Echo on the ring</a>,
+            <a href="../01-xray/07-first-reverse-proxy.html">Stage 07 · The first reverse proxy</a>,
+            <a href="../01-xray/08-xray-vision.html">Stage 08 · X-Ray vision</a>
+          </p>
+        </header>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+        <p>Zig has unusually good tools for this. A <code>packed struct(u64)</code> gives you named fields with an exact bit layout, and <code>@bitCast</code> converts it to a <code>u64</code> and back for free. The bit-counting builtins compile to single instructions. And with comptime you can make the compiler check your layouts against the kernel's constants.</p>
+
+        <section class="section section--goal" id="tldr">
+          <h2>TL;DR</h2>
+          <ul>
+            <li><code>packed struct(u64) { a: u8, b: u32, c: u24 }</code> is a <code>u64</code> with named bit ranges. <strong>The first field takes the lowest bits.</strong> <code>@bitOffsetOf</code> and <code>@bitSizeOf</code> tell you exactly where each field is.</li>
+            <li><code>@bitCast</code> reinterprets bits between same-sized types (packed struct to integer, <code>i32</code> to <code>u32</code>). It costs nothing at runtime.</li>
+            <li>Narrowing integers: <code>@truncate</code> keeps the low bits (never fails), <code>@intCast</code> asserts the value fits (panics in safe builds), and <code>std.math.cast</code> returns <code>?T</code> (use it for untrusted input).</li>
+            <li><code>@clz</code> (leading zeros), <code>@ctz</code> (trailing zeros) and <code>@popCount</code> are single instructions. <code>bits - @clz(v)</code> is "how many bits does <code>v</code> need", which is a log2 bucket.</li>
+            <li>Flags: a <code>packed struct(u8)</code> of <code>bool</code>s mirrors a C bitmask exactly (check it at comptime). <code>std.EnumSet</code> is for set <em>operations</em> and does not match any wire format.</li>
+          </ul>
+        </section>
+
+        <section class="section section--concept" id="packed-struct-exact-bit-layouts">
+          <h2><code>packed struct</code>: exact bit layouts</h2>
+          <p>Zig has three struct layouts:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>Layout</th><th>Field order</th><th>Padding</th><th>Use for</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>struct</code> (auto)</td><td>compiler may reorder</td><td>compiler decides</td><td>everything by default</td></tr>
+                <tr><td><code>extern struct</code></td><td>declaration order</td><td>C ABI rules</td><td>C interop, kernel ABI (<code>io_uring_sqe</code> is one)</td></tr>
+                <tr><td><code>packed struct(uN)</code></td><td>declaration order, <strong>from bit 0 upward</strong></td><td>none, ever</td><td>bit fields inside an integer</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>A packed struct is really an integer. <code>packed struct(u64)</code> says "this <em>is</em> a <code>u64</code>", and the compiler checks that the fields add up to exactly 64 bits.</p>
+
+          <p>Here is a <code>user_data</code> layout for a proxy with session slots that get reused:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p8_bits_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p8_bits_test.zig (excerpt)
+const Kind = enum(u8) { accept = 1, recv = 2, send = 3, close = 4, _ };
+
+/// A 64-bit io_uring user_data with a layout we choose.
+///
+///   63            40 39                        8 7        0
+///  +----------------+---------------------------+----------+
+///  |  generation:24 |        session:32         |  kind:8  |
+///  +----------------+---------------------------+----------+
+const Tag = packed struct(u64) {
+    kind: Kind, // bits 0..7  (first field = lowest bits)
+    session: u32, // bits 8..39
+    generation: u24, // bits 40..63
+
+    pub fn encode(t: Tag) u64 {
+        return @bitCast(t);
+    }
+    pub fn decode(user_data: u64) Tag {
+        return @bitCast(user_data);
+    }
+};</code></pre>
+          </figure>
+
+          <p>The test pins the layout and shows that the packed struct is just a nicer way of writing shifts and ORs:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p8_bits_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p8_bits_test.zig (excerpt)
+test "packed struct(u64) layout is exact" {
+    try testing.expectEqual(64, @bitSizeOf(Tag));
+    try testing.expectEqual(0, @bitOffsetOf(Tag, "kind"));
+    try testing.expectEqual(8, @bitOffsetOf(Tag, "session"));
+    try testing.expectEqual(40, @bitOffsetOf(Tag, "generation"));
+
+    const t: Tag = .{ .kind = .send, .session = 7, .generation = 1 };
+    try testing.expectEqual(@as(u64, 0x0000_0100_0000_0703), t.encode());
+
+    // Same bits, by hand. The packed struct is just a nicer spelling of this.
+    const manual: u64 = (@as(u64, 1) &lt;&lt; 40) | (@as(u64, 7) &lt;&lt; 8) | @intFromEnum(Kind.send);
+    try testing.expectEqual(manual, t.encode());
+
+    // Round trip, including a kind the enum has never heard of.
+    const back = Tag.decode(0xABCDEF_FFFFFFFF_2A);
+    try testing.expectEqual(@as(u8, 0x2A), @intFromEnum(back.kind));
+    try testing.expectEqual(std.math.maxInt(u32), back.session);
+    try testing.expectEqual(@as(u24, 0xABCDEF), back.generation);
+}</code></pre>
+          </figure>
+
+          <pre class="diagram"> Tag{ .kind = .send, .session = 7, .generation = 1 }  ──@bitCast──▶  0x0000_0100_0000_0703
+
+ bit 63                                    bit 0
+  │ 00 00 01 │ 00 00 00 07 │ 03 │
+  └generation┘└──session───┘└kind┘
+     (24)          (32)      (8)</pre>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p>Stage 06 and stage 07 specify their own layout, <code>(conn &lt;&lt; 8) | op</code> with an <code>enum(u8)</code> op, and the tests check exact values such as <code>encode(.send, 7) == 0x0703</code>. That is the <code>Tag</code> above without the generation field. Whether you implement it with shifts or with a packed struct is up to you. Both compile to the same instructions.</p>
+          </aside>
+
+          <h3>Why a generation counter?</h3>
+          <p>Slots are reused. Session 2 closes, a new client gets slot 2, and <em>then</em> a late CQE for the old session's RECV shows up (cancelation and teardown make this easy to hit). With <code>(slot, kind)</code> alone you would hand that completion to the wrong connection. A generation number that you bump every time a slot is reused makes stale completions detectable:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p8_bits_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p8_bits_test.zig (excerpt)
+const Slot = struct { generation: u24 = 0, live: bool = false };
+
+test "a stale CQE for a recycled slot is detected" {
+    var slots: [4]Slot = @splat(.{});
+    // Session 2 opens: generation 0. We submit a RECV tagged with it.
+    slots[2] = .{ .generation = 0, .live = true };
+    const old_recv: Tag = .{ .kind = .recv, .session = 2, .generation = slots[2].generation };
+    // Session 2 closes and the slot is reused: bump the generation (wrapping).
+    slots[2].generation +%= 1;
+    // ...then the old RECV's CQE finally arrives.
+    const cqe_tag = Tag.decode(old_recv.encode());
+    const slot = slots[cqe_tag.session];
+    try testing.expect(cqe_tag.generation != slot.generation); // stale: drop it
+}</code></pre>
+          </figure>
+
+          <p><code>+%=</code> is wrapping addition, so a <code>u24</code> generation wraps after 16 million reuses of one slot. That is fine, since a CQE would have to be 16 million reuses late to be confused. Project 1's stage 07 avoids the problem differently: it never frees a session while <code>inflight &gt; 0</code>. Generations are what you reach for when you <em>cannot</em> wait, such as with multishot ops in Project 3.</p>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><code>user_data</code> is also commonly a <strong>pointer</strong>. <code>std.Io.Uring</code> (see the std.Io primer) puts a <code>*Fiber</code> straight into <code>user_data</code>, and uses the pointer's alignment to smuggle a 2-bit tag into the low bits. More on that at the end of this primer.</p>
+          </aside>
+
+          <h3>Taking the address of a packed field</h3>
+          <p>Packed fields do not start on byte boundaries in general, so <code>&amp;tag.session</code> is not a <code>*u32</code>:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p8_error_packed_ptr.zig (SUPPOSED to fail)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p8_error_packed_ptr.zig (SUPPOSED to fail)
+const Tag = packed struct(u64) { kind: u8, session: u32, generation: u24 };
+
+fn bump(p: *u32) void {
+    p.* += 1;
+}
+
+test "address of a packed field" {
+    var tag: Tag = .{ .kind = 1, .session = 2, .generation = 3 };
+    bump(&amp;tag.session);
+}</code></pre>
+          </figure>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">snippet</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code>p8_error_packed_ptr.zig:11:10: error: expected type '*u32', found '*align(8:8:8) u32'
+p8_error_packed_ptr.zig:11:10: note: pointer host size '8' cannot cast into pointer host size '0'
+p8_error_packed_ptr.zig:11:10: note: pointer bit offset '8' cannot cast into pointer bit offset '0'</code></pre>
+          </figure>
+
+          <p><code>*align(8:8:8) u32</code> reads "a pointer to a <code>u32</code> stored at bit offset 8 inside an 8-byte host integer". Copy the field out, modify it, and write it back. Alternatively, keep packed structs as <em>values</em>: you decode, use the fields, and encode.</p>
+        </section>
+
+        <section class="section section--concept" id="bitcast-reinterpreting-bits">
+          <h2><code>@bitCast</code>: reinterpreting bits</h2>
+          <p><code>@bitCast(x)</code> keeps every bit and changes only the type. The result type comes from context (<code>const u: u64 = @bitCast(t);</code>), and both types must have the same bit size. Typical uses in this course:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p8_bits_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p8_bits_test.zig (excerpt)
+test "@bitCast cheat sheet" {
+    const tag: Tag = .{ .kind = .recv, .session = 9, .generation = 0 };
+    const ud: u64 = @bitCast(tag); // packed struct -&gt; integer
+    const again: Tag = @bitCast(ud); // integer -&gt; packed struct
+    const as_unsigned: u32 = @bitCast(@as(i32, -1)); // two's complement bits
+    try testing.expectEqual(@as(u64, 0x0902), ud);
+    try testing.expectEqual(@as(u32, 9), again.session);
+    try testing.expectEqual(@as(u32, 0xFFFF_FFFF), as_unsigned);
+}</code></pre>
+          </figure>
+
+          <p>The same goes for flags: <code>sqe.flags = @bitCast(SqeFlags{ .io_link = true })</code> (see the flag sets section below).</p>
+
+          <p>The CQE result <code>res: i32</code> is a good example of where you do <em>not</em> want <code>@bitCast</code>. A negative <code>res</code> is <code>-errno</code>, and you want the <em>number</em> <code>errno</code>, so negate it and convert it as a value:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p8_bits_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p8_bits_test.zig (excerpt)
+    // A CQE's res is an i32: negative means -errno.
+    const res: i32 = -11;
+    const errno: linux.E = @enumFromInt(@as(u16, @intCast(-res)));
+    try testing.expectEqual(linux.E.AGAIN, errno);</code></pre>
+          </figure>
+
+          <p>(The syscall return convention in stage 01 is the same trick at <code>usize</code> width: the kernel returns <code>-errno</code> as a huge unsigned number, and <code>linux.errno(rc)</code> decodes it.)</p>
+        </section>
+
+        <section class="section section--concept" id="enums-with-explicit-tag-types">
+          <h2>Enums with explicit tag types</h2>
+          <p><code>enum(u8) { accept = 1, recv = 2, ... }</code> fixes both the size and the values, so the enum can sit inside a packed struct or be compared with kernel numbers. Add <code>_</code> to make it <strong>non-exhaustive</strong>: every <code>u8</code> is then a valid value, including ones you did not name. That is the right choice for anything that comes back from the kernel or across the network, because <code>@enumFromInt</code> on an exhaustive enum with an unnamed value is illegal behaviour. <code>std.os.linux.IORING_OP</code> ends in <code>_</code> for exactly this reason: newer kernels add opcodes.</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p8_bits_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p8_bits_test.zig (excerpt)
+test "enum(u8) with `_`: unknown values are representable" {
+    const k: Kind = @enumFromInt(200); // legal because Kind is non-exhaustive
+    switch (k) {
+        .accept, .recv, .send, .close =&gt; return error.TestUnexpectedResult,
+        _ =&gt; {}, // the "some other number" prong
+    }
+    try testing.expectEqual(@as(?Kind, null), std.enums.fromInt(Kind, 300)); // does not fit in u8
+    try testing.expectEqual(@as(?[:0]const u8, null), std.enums.tagName(Kind, k));
+    try testing.expectEqualStrings("send", std.enums.tagName(Kind, .send).?);
+}</code></pre>
+          </figure>
+
+          <p>The <code>_ =&gt;</code> prong is the non-exhaustive version of <code>else</code>: it matches every unnamed value, and the compiler still makes you list every <em>named</em> one. Add a tag later and every switch that forgot it stops compiling.</p>
+        </section>
+
+        <section class="section section--concept" id="narrowing-integers">
+          <h2>Narrowing integers: <code>@truncate</code>, <code>@intCast</code>, <code>std.math.cast</code></h2>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p8_bits_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p8_bits_test.zig (excerpt)
+test "narrowing integers on purpose" {
+    const big: u64 = 0x1234_5678_9ABC;
+    // @truncate keeps the low bits. Never fails, never checks.
+    try testing.expectEqual(@as(u16, 0x9ABC), @as(u16, @truncate(big)));
+    // @intCast asserts the value fits (a panic in safe builds if it doesn't).
+    const small: u64 = 4096;
+    try testing.expectEqual(@as(u32, 4096), @as(u32, @intCast(small)));
+    // std.math.cast: "does it fit?" as an optional. Use it on untrusted input.
+    try testing.expectEqual(@as(?u32, null), std.math.cast(u32, big));
+    try testing.expectEqual(@as(?u32, 4096), std.math.cast(u32, small));
+    // ...
+}</code></pre>
+          </figure>
+
+          <p>Pick by intent:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>You mean</th><th>Use</th><th>If it doesn't fit</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>"I want the low N bits" (unpacking, hashing)</td><td><code>@truncate</code></td><td>bits are dropped, by design</td></tr>
+                <tr><td>"This always fits, I checked" (<code>buf.len</code> into <code>sqe.len: u32</code>)</td><td><code>@intCast</code></td><td>panic: <code>integer does not fit in destination type</code> (Debug/ReleaseSafe), UB in ReleaseFast</td></tr>
+                <tr><td>"This might not fit" (parsed input, kernel values)</td><td><code>std.math.cast(T, x)</code></td><td><code>null</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><code>sqe.len = @intCast(buf.len)</code> in your <code>prepRead</code> is an assertion that the buffer is under 4 GiB. That is a reasonable thing to assert for a single READ, but know that you are asserting it.</p>
+          </aside>
+
+          <p>Shifts are a related trap. The shift amount must have type <code>std.math.Log2Int(T)</code>, which is <code>u6</code> for <code>u64</code>. <code>@as(u64, 1) &lt;&lt; 64</code> is a compile error with a comptime amount, and a runtime panic if <code>@intCast</code> squeezes a runtime 64 into a <code>u6</code>. That is stage 08's <code>1 &lt;&lt; 64</code> gotcha: the top histogram bucket's upper bound must be special-cased to <code>maxInt(u64)</code>.</p>
+
+          <h3><code>std.math</code> helpers you will actually use</h3>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p8_bits_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p8_bits_test.zig (excerpt)
+test "std.math helpers that show up around rings" {
+    try testing.expect(std.math.isPowerOfTwo(@as(u32, 256)));
+    try testing.expectEqual(@as(u32, 512), try std.math.ceilPowerOfTwo(u32, 300));
+    try testing.expectEqual(@as(u5, 8), std.math.log2_int(u32, 256));
+    try testing.expectEqual(@as(u32, 3), try std.math.divCeil(u32, 9000, 4096));
+    try testing.expectEqual(u6, std.math.Log2Int(u64)); // the type of a u64 shift amount
+    try testing.expectEqual(0xFF_FFFF, std.math.maxInt(u24));
+}</code></pre>
+          </figure>
+
+          <p><code>isPowerOfTwo</code> and <code>ceilPowerOfTwo</code> cover stage 01's ring sizing, <code>divCeil</code> gives "how many 4 KiB blocks" for stage 05, and <code>maxInt</code> is the <code>Histogram.min</code> sentinel in stage 08.</p>
+        </section>
+
+        <section class="section section--concept" id="clz-ctz-popcount">
+          <h2><code>@clz</code>, <code>@ctz</code>, <code>@popCount</code></h2>
+          <p>Three builtins that map to one or a few instructions on modern CPUs (<code>lzcnt</code>, <code>tzcnt</code> and <code>popcnt</code> on x86_64; <code>clz</code>, <code>rbit</code> + <code>clz</code>, and a short NEON <code>cnt</code> sequence on arm64):</p>
+          <ul>
+            <li><code>@clz(x)</code>: count <strong>leading</strong> zeros, from the most significant bit. <code>@clz(@as(u32, 0)) == 32</code>.</li>
+            <li><code>@ctz(x)</code>: count <strong>trailing</strong> zeros, from bit 0. <code>@ctz(@as(u32, 0)) == 32</code>.</li>
+            <li><code>@popCount(x)</code>: count the one bits.</li>
+          </ul>
+          <p>The result type is the smallest unsigned integer that can hold the bit width: <code>u6</code> for a <code>u32</code>, <code>u7</code> for a <code>u64</code>.</p>
+
+          <h3>A log2 bucket in one instruction</h3>
+          <p>"How many bits does <code>v</code> need?" is <code>width - @clz(v)</code>. For <code>v &gt; 0</code>, that is <code>floor(log2(v)) + 1</code>, and it maps every value into a power-of-two bucket:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p8_bits_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p8_bits_test.zig (excerpt)
+/// floor(log2(v)) + 1 for v &gt; 0, and 0 for v == 0: "how many bits does v need?"
+fn bitLength(v: u32) u6 {
+    return 32 - @as(u6, @clz(v));
+}
+
+test "@clz: a log2 bucket in one instruction" {
+    try testing.expectEqual(@as(u6, 0), bitLength(0)); // @clz(0) == 32
+    try testing.expectEqual(@as(u6, 1), bitLength(1));
+    try testing.expectEqual(@as(u6, 2), bitLength(3));
+    try testing.expectEqual(@as(u6, 10), bitLength(1000));
+    try testing.expectEqual(@as(u6, 11), bitLength(1024)); // 2^10 starts a new bucket
+    try testing.expectEqual(@as(u6, 32), bitLength(std.math.maxInt(u32)));
+}</code></pre>
+          </figure>
+
+          <pre class="diagram"> bucket:   0     1     2       3        4          ...   11              ...
+ values:  {0}   {1}  {2,3}  {4..7}   {8..15}       ...  {1024..2047}     ...
+ width:          1     2      4        8                  1024           (doubles each time)</pre>
+
+          <p>Bucket <code>b ≥ 1</code> holds <code>[2^(b-1), 2^b - 1]</code>. Every bucket is twice as wide as the one before. That is exactly right for latencies, where you care about 10 µs vs 20 µs and 10 ms vs 20 ms, but not 10.000 ms vs 10.001 ms. Stage 08 does this at <code>u64</code> width (65 buckets, numbered 0 to 64). Its edge cases, <code>bucketUpper(64)</code> and the percentile rank, are yours to get right.</p>
+
+          <h3>Walking set bits</h3>
+          <p><code>x &amp; (x - 1)</code> clears the lowest set bit, and <code>@ctz</code> tells you which bit that was. Put them together and you visit only the set bits:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p8_bits_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p8_bits_test.zig (excerpt)
+test "@popCount and @ctz: count and walk set bits" {
+    const mask: u32 = 0b1010_0110;
+    try testing.expectEqual(@as(u6, 4), @popCount(mask));
+    try testing.expectEqual(@as(u6, 1), @ctz(mask)); // lowest set bit
+    try testing.expectEqual(@as(u6, 32), @ctz(@as(u32, 0)));
+
+    var seen: [4]u5 = undefined;
+    var n: usize = 0;
+    var m = mask;
+    while (m != 0) : (m &amp;= m - 1) { // clear lowest set bit
+        seen[n] = @intCast(@ctz(m));
+        n += 1;
+    }
+    try testing.expectEqualSlices(u5, &amp;.{ 1, 2, 5, 7 }, seen[0..n]);
+}</code></pre>
+          </figure>
+
+          <p>That loop is how you would print <code>io_uring_params.features</code> by name (stage 01), or scan a free-slot bitmap for the first free slot.</p>
+        </section>
+
+        <section class="section section--concept" id="flag-sets">
+          <h2>Flag sets</h2>
+
+          <h3>A packed struct of bools that mirrors the kernel</h3>
+          <p><code>IOSQE_*</code> are bit positions in the SQE's <code>flags: u8</code>. Mirror them with a <code>packed struct(u8)</code>, and let a <code>comptime</code> block prove that the mirror matches the ABI:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p8_bits_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p8_bits_test.zig (excerpt)
+const SqeFlags = packed struct(u8) {
+    fixed_file: bool = false, // IOSQE_FIXED_FILE       1 &lt;&lt; 0
+    io_drain: bool = false, // IOSQE_IO_DRAIN         1 &lt;&lt; 1
+    io_link: bool = false, // IOSQE_IO_LINK          1 &lt;&lt; 2
+    io_hardlink: bool = false, // IOSQE_IO_HARDLINK      1 &lt;&lt; 3
+    async: bool = false, // IOSQE_ASYNC            1 &lt;&lt; 4
+    buffer_select: bool = false, // IOSQE_BUFFER_SELECT    1 &lt;&lt; 5
+    cqe_skip_success: bool = false, // IOSQE_CQE_SKIP_SUCCESS 1 &lt;&lt; 6
+    _reserved: u1 = 0,
+
+    // The compiler checks the mirror against the kernel ABI for us.
+    comptime {
+        const pairs = .{
+            .{ "fixed_file", linux.IOSQE_FIXED_FILE },
+            .{ "io_drain", linux.IOSQE_IO_DRAIN },
+            .{ "io_link", linux.IOSQE_IO_LINK },
+            .{ "io_hardlink", linux.IOSQE_IO_HARDLINK },
+            .{ "async", linux.IOSQE_ASYNC },
+            .{ "buffer_select", linux.IOSQE_BUFFER_SELECT },
+            .{ "cqe_skip_success", linux.IOSQE_CQE_SKIP_SUCCESS },
+        };
+        for (pairs) |p| {
+            if ((1 &lt;&lt; @bitOffsetOf(SqeFlags, p[0])) != p[1])
+                @compileError("SqeFlags." ++ p[0] ++ " is at the wrong bit");
+        }
+    }
+};
+
+test "packed flags &lt;-&gt; kernel bitmask" {
+    const f: SqeFlags = .{ .io_link = true, .async = true };
+    const raw: u8 = @bitCast(f);
+    try testing.expectEqual(@as(u8, linux.IOSQE_IO_LINK | linux.IOSQE_ASYNC), raw);
+
+    var sqe = std.mem.zeroes(linux.io_uring_sqe);
+    sqe.flags = @bitCast(SqeFlags{ .cqe_skip_success = true });
+    const back: SqeFlags = @bitCast(sqe.flags);
+    try testing.expect(back.cqe_skip_success and !back.io_link);
+}</code></pre>
+          </figure>
+
+          <p>Things worth noticing:</p>
+          <ul>
+            <li>Each <code>bool</code> in a packed struct is exactly <strong>one bit</strong>.</li>
+            <li>The padding field <code>_reserved: u1 = 0</code> makes the struct add up to 8 bits. Its default of 0 means new SQEs never set reserved bits.</li>
+            <li>The <code>comptime</code> block runs every time the type is analysed. Swap two fields and the build fails with "SqeFlags.io_link is at the wrong bit". The documentation cannot drift from the code.</li>
+            <li><code>async</code> is a perfectly good field name in 0.16. It stopped being a keyword when the language-level async was removed (see the std.Io primer).</li>
+          </ul>
+
+          <p>This is the same style std uses for its own flag types. <code>std.Io.net</code> has <code>SendFlags = packed struct(u8) { confirm, dont_route, eor, oob, fastopen, _: u3 }</code>, and <code>std.posix.MAP</code> is a packed struct you have already used with <code>mmap</code> (<code>.{ .TYPE = .SHARED, .POPULATE = true }</code>).</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p>Bit order inside a packed struct is about the <strong>integer</strong>, not bytes in memory. Field 0 is the least significant bit of the backing integer. How that integer is laid out in memory depends on the target's endianness, as for any integer. Both of the course's targets (aarch64 and x86_64) are little-endian, and the kernel defines the flags as integer masks anyway, so <code>@bitCast</code> to <code>u8</code>/<code>u32</code> is the right bridge.</p>
+          </aside>
+
+          <h3><code>std.EnumSet</code>: when you want a set, not a wire format</h3>
+          <p><code>std.EnumSet(E)</code> is a bitset indexed by an enum, with set operations: <code>initMany</code>, <code>initOne</code>, <code>insert</code>, <code>remove</code>, <code>contains</code>, <code>count</code>, <code>setUnion</code>, <code>iterator</code>, and more.</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p8_bits_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p8_bits_test.zig (excerpt)
+test "std.EnumSet: when you want set operations, not a wire format" {
+    const Flag = enum { fixed_file, io_drain, io_link, io_hardlink, async };
+    var a: std.EnumSet(Flag) = .initMany(&amp;.{ .io_link, .async });
+    const b: std.EnumSet(Flag) = .initOne(.io_drain);
+    a.setUnion(b);
+    try testing.expectEqual(@as(usize, 3), a.count());
+    try testing.expect(a.contains(.io_drain));
+    var it = a.iterator();
+    try testing.expectEqual(Flag.io_drain, it.next().?); // declaration order
+}</code></pre>
+          </figure>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th></th><th>packed struct of bools</th><th><code>std.EnumSet(E)</code></th></tr>
+              </thead>
+              <tbody>
+                <tr><td>Matches a C/kernel bitmask</td><td>yes, exactly (check it at comptime)</td><td>no: bits follow the enum's <em>index</em> order, and the backing type is internal</td></tr>
+                <tr><td>Named field access</td><td><code>f.io_link</code></td><td><code>s.contains(.io_link)</code></td></tr>
+                <tr><td>Set algebra, iteration, count</td><td>by hand (<code>@popCount(@as(u8, @bitCast(f)))</code>)</td><td>built in</td></tr>
+                <tr><td>Generic over "a flag"</td><td>no, each flag is a separate field</td><td>yes, the flag is a value of <code>E</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>Rule of thumb: <strong>packed struct at the ABI boundary, EnumSet in your own logic.</strong></p>
+        </section>
+
+        <section class="section section--concept" id="tagged-pointers">
+          <h2>Tagged pointers: what <code>std.Io.Uring</code> does with <code>user_data</code></h2>
+          <p>A pointer to a type with alignment 8 always has its low 3 bits zero. Those bits are free storage. <code>std/Io/Uring.zig</code> uses them to tell completions apart:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/zig/std/Io/Uring.zig (0.16.0, Completion.Userdata)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/zig/std/Io/Uring.zig (0.16.0, Completion.Userdata)
+const Userdata = enum(usize) {
+    unused,
+    wakeup,
+    futex_wake,
+    close,
+    cleanup,
+    exit,
+    /// If bit 0 is 1, a pointer to the `context` field of `Io.Batch.Storage.Pending`.
+    /// If bits 0 and 1 are 0, a `*Fiber`.
+    _,
+};</code></pre>
+          </figure>
+
+          <p>And in its event loop (<code>idle</code>, line 1147):</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">lib/zig/std/Io/Uring.zig (0.16.0, excerpt from idle)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// lib/zig/std/Io/Uring.zig (0.16.0, excerpt from idle)
+_ =&gt; if (@as(?*Fiber, ready_fiber: switch (@as(u2, @truncate(cqe.user_data))) {
+    0b00 =&gt; {
+        const ready_fiber: *Fiber = @ptrFromInt(cqe.user_data &amp; ~@as(usize, 0b11));
+        // ...</code></pre>
+          </figure>
+
+          <p>Small integers (0 to 5) are special events. Anything else is a pointer, and its low 2 bits say what <em>kind</em> of pointer. Here is the trick in isolation:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p8_bits_test.zig (excerpt)</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p8_bits_test.zig (excerpt)
+const Fiber = struct { id: u64 }; // @alignOf(Fiber) == 8 =&gt; low 3 bits of its address are 0
+
+test "steal the alignment bits of a pointer for a tag" {
+    var f: Fiber = .{ .id = 99 };
+    comptime std.debug.assert(@alignOf(Fiber) &gt;= 4);
+    const ptr_bits: u64 = @intFromPtr(&amp;f);
+    try testing.expectEqual(@as(u64, 0), ptr_bits &amp; 0b111);
+
+    const ud = ptr_bits | 0b01; // tag 1 in the low bits
+    const tag: u2 = @truncate(ud);
+    const back: *Fiber = @ptrFromInt(ud &amp; ~@as(u64, 0b11));
+    try testing.expectEqual(@as(u2, 1), tag);
+    try testing.expectEqual(@as(u64, 99), back.id);
+}</code></pre>
+          </figure>
+
+          <p>The <code>comptime</code> assert on <code>@alignOf</code> is what makes this safe: if someone changes <code>Fiber</code> so it is only 2-byte aligned, the build breaks instead of the tags corrupting pointers.</p>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p>So there are two schools of <code>user_data</code>: <strong>index + kind</strong> (your proxy: a slot number and an op, stable across reallocation, easy to print in the X-ray) and <strong>tagged pointer</strong> (std.Io.Uring: zero lookups, but the object must stay put until the CQE arrives). Both are just bit packing in a <code>u64</code>.</p>
+          </aside>
+        </section>
+
+        <section class="section section--task" id="try-it">
+          <h2>Try it</h2>
+
+          <h3>Exercise 1: decode CQE flags</h3>
+          <p><code>cqe.flags</code> is a <code>u32</code>: <code>IORING_CQE_F_BUFFER</code> (bit 0), <code>IORING_CQE_F_MORE</code> (bit 1), <code>IORING_CQE_F_SOCK_NONEMPTY</code> (bit 2), <code>IORING_CQE_F_NOTIF</code> (bit 3), and the upper 16 bits (<code>IORING_CQE_BUFFER_SHIFT = 16</code>) hold a buffer ID when <code>F_BUFFER</code> is set. Write a <code>packed struct(u32)</code> mirror with a comptime ABI check, and decode a CQE that has <code>F_BUFFER | F_MORE</code> and buffer ID 7. (You will need this for buffer rings in Project 3.)</p>
+
+          <div class="hint-stack">
+            <details class="hint" data-tier="3">
+              <summary>Answer</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p8_exercises_test.zig (excerpt)</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// examples/p8_exercises_test.zig (excerpt)
+const CqeFlags = packed struct(u32) {
+    buffer: bool = false, // IORING_CQE_F_BUFFER        1 &lt;&lt; 0
+    more: bool = false, // IORING_CQE_F_MORE          1 &lt;&lt; 1
+    sock_nonempty: bool = false, // IORING_CQE_F_SOCK_NONEMPTY 1 &lt;&lt; 2
+    notif: bool = false, // IORING_CQE_F_NOTIF         1 &lt;&lt; 3
+    _pad: u12 = 0,
+    buffer_id: u16 = 0, // upper 16 bits: IORING_CQE_BUFFER_SHIFT
+
+    comptime {
+        if (1 &lt;&lt; @bitOffsetOf(CqeFlags, "more") != linux.IORING_CQE_F_MORE) @compileError("more");
+        if (1 &lt;&lt; @bitOffsetOf(CqeFlags, "notif") != linux.IORING_CQE_F_NOTIF) @compileError("notif");
+        if (@bitOffsetOf(CqeFlags, "buffer_id") != linux.IORING_CQE_BUFFER_SHIFT) @compileError("bid");
+    }
+};
+
+test "exercise 1: decode CQE flags" {
+    const raw: u32 = (7 &lt;&lt; linux.IORING_CQE_BUFFER_SHIFT) | linux.IORING_CQE_F_BUFFER | linux.IORING_CQE_F_MORE;
+    const f: CqeFlags = @bitCast(raw);
+    try testing.expect(f.buffer and f.more and !f.notif);
+    try testing.expectEqual(@as(u16, 7), f.buffer_id);
+}</code></pre>
+                </figure>
+                <p>Note that <code>_pad: u12</code> lumps together bits 4 to 15. The kernel has since defined more of them (<code>IORING_CQE_F_BUF_MORE</code>, <code>IORING_CQE_F_SKIP</code>, ...). Give those bits names only when you need them, and give each one an ABI check when you do.</p>
+              </div>
+            </details>
+          </div>
+
+          <h3>Exercise 2: name the set bits</h3>
+          <p>Write <code>writeFeatures(w: *std.Io.Writer, features: u32) !void</code> that prints the name of every set <code>IORING_FEAT_*</code> bit, in bit order, using <code>@ctz</code> and a name table. For <code>SINGLE_MMAP | NODROP | EXT_ARG</code> it should print <code>SINGLE_MMAP NODROP EXT_ARG </code>.</p>
+
+          <div class="hint-stack">
+            <details class="hint" data-tier="3">
+              <summary>Answer</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p8_exercises_test.zig (excerpt)</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// examples/p8_exercises_test.zig (excerpt)
+const feat_names = [_][]const u8{
+    "SINGLE_MMAP", "NODROP", "SUBMIT_STABLE", "RW_CUR_POS", "CUR_PERSONALITY",
+    "FAST_POLL", "POLL_32BITS", "SQPOLL_NONFIXED", "EXT_ARG",
+};
+
+fn writeFeatures(w: *std.Io.Writer, features: u32) !void {
+    var m = features;
+    while (m != 0) : (m &amp;= m - 1) {
+        const bit = @ctz(m);
+        const name = if (bit &lt; feat_names.len) feat_names[bit] else "?";
+        try w.print("{s} ", .{name});
+    }
+}
+
+test "exercise 2: name the set bits" {
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&amp;buf);
+    try writeFeatures(&amp;w, linux.IORING_FEAT_SINGLE_MMAP | linux.IORING_FEAT_NODROP | linux.IORING_FEAT_EXT_ARG);
+    try testing.expectEqualStrings("SINGLE_MMAP NODROP EXT_ARG ", w.buffered());
+}</code></pre>
+                </figure>
+                <p>The loop runs once per <em>set</em> bit, not once per possible bit. Stage 01 ships a <code>feature_names</code> table in <code>ring.zig</code> that pairs each bit with its name. Same data, different shape.</p>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section section--hints" id="pitfalls">
+          <h2>Pitfalls</h2>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Assuming the first field is the high bits.</strong> In a <code>packed struct</code>, the <em>first</em> field is bit 0. If you draw your layout MSB-first (as most diagrams do), the field order in the code is the reverse of the drawing. Pin it with <code>@bitOffsetOf</code> tests.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Exhaustive enums for kernel values.</strong> <code>@enumFromInt</code> with a value that has no name in an exhaustive enum is illegal behaviour (a panic in safe builds). Anything decoded from <code>user_data</code>, a CQE, or the network should use a non-exhaustive enum (<code>_</code>) or go through <code>std.enums.fromInt</code>.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong><code>@intCast</code> as a type conversion.</strong> It is an <em>assertion</em>. Use <code>@truncate</code> when you mean "low bits", and <code>std.math.cast</code> when the value may legitimately not fit.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Shifting by the full width.</strong> <code>x &lt;&lt; 64</code> on a <code>u64</code> does not exist: the shift type is <code>u6</code>. Special-case the top bucket (or use <code>std.math.shl</code>, which returns 0 for oversized shifts) instead of letting a runtime <code>@intCast</code> panic.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong><code>@clz(0)</code> and <code>@ctz(0)</code> are the bit width, not undefined.</strong> That is convenient (it makes <code>width - @clz(0) == 0</code>), but it means a "find first set bit" loop on an all-zero mask must check for zero first, or it gets index 32 or 64.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Pointers to packed fields.</strong> <code>&amp;tag.session</code> is a <code>*align(8:8:8) u32</code>, not a <code>*u32</code>. Copy the field out, change it, and write it back.</p>
+          </aside>
+        </section>
+
+        <section class="section section--reading" id="further-reading">
+          <h2>Further reading</h2>
+          <ul class="reading-list">
+            <li>Zig language reference (0.16.0), sections <strong>packed struct</strong>, <strong>extern struct</strong>, <strong>enum</strong> (non-exhaustive enums), <strong>@bitCast</strong>, <strong>@bitOffsetOf</strong>, <strong>@truncate</strong>, <strong>@intCast</strong>, <strong>@clz</strong>, <strong>@ctz</strong>, <strong>@popCount</strong>, <strong>@enumFromInt</strong>, and <strong>Wrapping Operations</strong>.</li>
+            <li>Source, 0.16.0:
+              <ul>
+                <li><code>std/os/linux.zig</code>: <code>IORING_OP</code>, <code>IOSQE_BIT</code> and the <code>IOSQE_*</code> masks (line 6569), <code>IORING_CQE_F_*</code> (line 6782), <code>IORING_FEAT_*</code> (line 6877).</li>
+                <li><code>std/os/linux/io_uring_sqe.zig</code>: the SQE <code>extern struct</code>.</li>
+                <li><code>std/Io/Uring.zig</code>: <code>Completion.Userdata</code> (line 1093) and <code>idle</code> (line 1147), the tagged-pointer <code>user_data</code> scheme.</li>
+                <li><code>std/Io/net.zig</code>: <code>SendFlags</code>, <code>ReceiveFlags</code>, <code>IncomingMessage.Flags</code> (packed flag structs in the wild).</li>
+                <li><code>std/math.zig</code>: <code>cast</code>, <code>isPowerOfTwo</code>, <code>ceilPowerOfTwo</code>, <code>log2_int</code>, <code>Log2Int</code>, <code>divCeil</code>, <code>shl</code>.</li>
+                <li><code>std/enums.zig</code>: <code>fromInt</code>, <code>tagName</code>, <code>EnumSet</code>.</li>
+              </ul>
+            </li>
+            <li><code>man 7 io_uring</code>, <code>man 2 io_uring_enter</code> (the <code>user_data</code> field and the SQE/CQE flag lists).</li>
+            <li><em>Hacker's Delight</em> by Henry S. Warren Jr.: the classic book of bit tricks, including <code>x &amp; (x - 1)</code>.</li>
+            <li><code>examples/p8_bits_test.zig</code>, <code>examples/p8_exercises_test.zig</code>: every snippet above, runnable. <code>examples/p8_error_packed_ptr.zig</code>: the deliberate compile error.</li>
+          </ul>
+        </section>
+
+        <div class="checkpoint-card">
+          <p class="checkpoint-card__label">Finished reading?</p>
+          <div class="checkpoint-card__actions">
+            <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark primer read</button>
+            <small>Marks this primer done on this device.</small>
+          </div>
+        </div>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Primer navigation">
+        <a class="stage-nav__link stage-nav__link--prev" href="p7-async-io.html">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">P7 · Async I/O (std.Io)</span>
+        </a>
+        <span class="stage-nav__link stage-nav__link--next stage-nav__link--disabled" aria-disabled="true">
+          <span class="stage-nav__dir">Next →</span>
+          <span class="stage-nav__title">End of primers</span>
+        </span>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="../index.html">Course home</a></p>
+  </footer>
+</body>
+</html>

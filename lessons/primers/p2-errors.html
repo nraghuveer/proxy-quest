@@ -1,0 +1,689 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Primer P2 · Errors in depth — Proxy Quest</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/lesson.js" defer></script>
+</head>
+<body data-stage="primers/p2">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="../index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li>Zig Primers</li>
+          <li aria-current="page">P2</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Zig primers">
+      <nav aria-label="Zig primers">
+        <p class="sidebar__title">ZIG PRIMERS</p>
+        <ol class="stage-list">
+          <li class="stage-item" data-stage="primers/p1"><a href="p1-interfaces.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P1</span><span class="stage-name">Interfaces</span></a></li>
+          <li class="stage-item is-current" data-stage="primers/p2"><a href="p2-errors.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P2</span><span class="stage-name">Errors in depth</span></a></li>
+          <li class="stage-item" data-stage="primers/p3"><a href="p3-pointers-layout.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P3</span><span class="stage-name">Pointers &amp; layout</span></a></li>
+          <li class="stage-item" data-stage="primers/p4"><a href="p4-atomics.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P4</span><span class="stage-name">Atomics &amp; memory model</span></a></li>
+          <li class="stage-item" data-stage="primers/p5"><a href="p5-comptime.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P5</span><span class="stage-name">comptime &amp; generics</span></a></li>
+          <li class="stage-item" data-stage="primers/p6"><a href="p6-allocators.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P6</span><span class="stage-name">Allocators</span></a></li>
+          <li class="stage-item" data-stage="primers/p7"><a href="p7-async-io.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P7</span><span class="stage-name">Async I/O (std.Io)</span></a></li>
+          <li class="stage-item" data-stage="primers/p8"><a href="p8-packed-bits.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P8</span><span class="stage-name">Packed structs &amp; bits</span></a></li>
+        </ol>
+        <p><small><a href="../01-xray/00-zig-catchup.html">← Back to Project 1 · X-Ray</a></small></p>
+        <p><small><a href="../index.html">Course home</a></small></p>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">PRIMER P2</p>
+          <h1>Errors in depth</h1>
+          <p class="lead">You already know the basics: <code>!T</code>, <code>try</code>, <code>catch</code>. This primer covers the parts that matter once you're writing a systems library: how error sets combine and get inferred, exactly when <code>defer</code> and <code>errdefer</code> run, how error return traces work, how to turn a raw Linux syscall's <code>-errno</code> into a Zig error (you'll do this in stage 01), when to use <code>unreachable</code> instead, and what to do about the fact that <strong>Zig errors carry no data</strong>.</p>
+          <p class="lesson-meta"><span>Zig Primers</span><span class="meta-time">20 min</span></p>
+          <ul class="chips">
+            <li class="chip">error sets &amp; ||</li>
+            <li class="chip">inferred error sets</li>
+            <li class="chip">errdefer ordering</li>
+            <li class="chip">error return traces</li>
+            <li class="chip">-errno → error set</li>
+            <li class="chip">diagnostics out-params</li>
+          </ul>
+          <p>Used in: <a href="../01-xray/00-zig-catchup.html">Stage 00 · Zig 0.16 catch-up</a>, <a href="../01-xray/01-hello-ring-fd.html">Stage 01 · Hello, ring fd</a>, <a href="../01-xray/02-mapping-the-rings.html">Stage 02 · Mapping the rings</a>, <a href="../01-xray/03-first-light-nop.html">Stage 03 · First light: NOP</a>, <a href="../01-xray/04-batching-and-pressure.html">Stage 04 · Batching &amp; pressure</a>, <a href="../01-xray/05-real-io-files-nvme.html">Stage 05 · Real I/O: files &amp; NVMe</a></p>
+        </header>
+
+        <p>Examples live in <code>examples/p2_errors.zig</code>, <code>examples/p2_trace.zig</code> and <code>examples/p2_exercises.zig</code>:</p>
+
+        <figure class="codeblock">
+          <figcaption class="codeblock__header"><span class="codeblock__file">sh</span>
+            <button type="button" class="copy-btn">Copy</button></figcaption>
+          <pre><code class="language-sh">cd lessons/_content/primers/examples
+zig test p2_errors.zig
+zig run p2_trace.zig     # exits with status 1 on purpose</code></pre>
+        </figure>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+        <section class="section section--goal" id="tldr">
+          <h2>TL;DR</h2>
+          <ul>
+            <li>An <strong>error set</strong> is a set of names. Every <code>error.Foo</code> in the whole program gets one global integer (a <code>u16</code> by default), so <code>error.InvalidPort</code> in one set equals <code>error.InvalidPort</code> in any other. <code>A || B</code> is set union, and a subset coerces to a superset for free.</li>
+            <li><code>!T</code> without a named set asks the compiler to <strong>infer</strong> the set. That works well for internal functions. For public APIs, mutual recursion and function pointers, spell the set out.</li>
+            <li><code>defer</code> and <code>errdefer</code> run in <strong>reverse order of declaration</strong> when the scope exits. <code>errdefer</code> runs only if the scope exits <em>by returning an error</em>. It's how you release partly acquired resources, as in <code>Ring.init</code> in stage 02.</li>
+            <li>Raw Linux syscalls return a <code>usize</code> whose top 4095 values are <code>-errno</code>. Decode it with <code>std.os.linux.errno(rc)</code>, then <code>switch</code> to map each errno you care about onto a named error, and treat the ones that mean "my bug" as <code>unreachable</code>.</li>
+            <li>Errors carry no payload. When the caller needs details (which line, which item, which errno), pass a <strong>diagnostics out-parameter</strong>, or return a tagged union if failure is a normal result.</li>
+          </ul>
+        </section>
+
+        <section class="section section--concept" id="error-sets">
+          <h2>Error sets are just sets</h2>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_errors.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p2_errors.zig
+const ParseError = error{ InvalidPort, Empty };
+const NetError = error{ ConnectionRefused, Timeout };
+const ProxyError = ParseError || NetError; // union of the two sets
+
+fn dial(s: []const u8) ProxyError!u16 {
+    const port = try parsePort(s); // ParseError coerces into ProxyError
+    try connectTo(port); // so does NetError
+    return port;
+}</code></pre>
+          </figure>
+
+          <p>You'll write this exact shape in stage 00: <code>ParsePortsError = error{InvalidPort} || std.mem.Allocator.Error</code>. And again in stage 05, where <code>fileio.Error = sys.Error || error{ SubmissionQueueFull, ShortRead, WriteZero, DirectIoUnsupported }</code>.</p>
+
+          <p>A few facts that are easy to miss:</p>
+
+          <ul>
+            <li><strong>Names are global.</strong> <code>error.InvalidPort</code> has the same integer value everywhere, so <code>const a: ParseError = error.InvalidPort; const b: ProxyError = error.InvalidPort; a == b</code> is <code>true</code>. Two libraries can't define "different" <code>error.Timeout</code>s.</li>
+            <li><strong><code>anyerror</code></strong> is the set of every error in the program. Anything coerces <em>to</em> it. Going the other way (or from any superset to a subset) needs <code>@errorCast</code>, which is safety-checked: casting <code>error.Timeout</code> into <code>error{Empty, InvalidPort}</code> panics with <code>invalid error code</code> in Debug.</li>
+            <li><strong>Size.</strong> <code>@sizeOf(anyerror) == 2</code>. An error union <code>error{A}!u32</code> is 8 bytes on 64-bit: the <code>u32</code>, a 2-byte error code, and padding. Errors are cheap to return.</li>
+          </ul>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_errors.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p2_errors.zig
+const narrow: ParseError = error.Empty;
+const wide: anyerror = narrow; // always fine
+const back: ParseError = @errorCast(wide); // checked at runtime</code></pre>
+          </figure>
+        </section>
+
+        <section class="section section--concept" id="inferred-error-sets">
+          <h2>Inferred error sets</h2>
+
+          <p>Write <code>!T</code> with nothing before the <code>!</code> and the compiler collects every error the function can return:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_errors.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p2_errors.zig
+fn parseBoth(a: []const u8, b: []const u8) ![2]u16 {
+    return .{ try parsePort(a), try parsePort(b) };
+}
+// The inferred set is exactly error{ InvalidPort, Empty }.</code></pre>
+          </figure>
+
+          <p>That's great for internal helpers: add a <code>try</code> and the set grows with it. But inferred sets have limits:</p>
+
+          <ul>
+            <li><strong>Public API.</strong> The set <em>is</em> part of your function's type, and an inferred one changes whenever any callee changes. Callers that <code>switch</code> exhaustively on it break without warning. The course's stage signatures name their sets (<code>sys.Error!u32</code>, <code>Io.Writer.Error!void</code>) for this reason.</li>
+            <li>
+              <p><strong>Mutual recursion.</strong> If <code>even</code> calls <code>odd</code> and <code>odd</code> calls <code>even</code>, each one's inferred set depends on the other's:</p>
+
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">text</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-text">error: dependency loop with length 2
+    note: function 'rec2.even' uses inferred error set of function 'rec2.odd' here</code></pre>
+              </figure>
+
+              <p>(A function that just <code>try</code>s itself recursively <em>is</em> fine in 0.16, but one that <code>switch</code>es on its own inferred set fails with <code>function 'nest' uses its own inferred error set here</code>.) The fix is to name the set:</p>
+
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_errors.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// examples/p2_errors.zig
+const WalkError = error{TooDeep};
+fn even(n: u8) WalkError!bool {
+    if (n &gt; 100) return error.TooDeep;
+    return if (n == 0) true else odd(n - 1);
+}
+fn odd(n: u8) WalkError!bool {
+    return if (n == 0) false else even(n - 1);
+}</code></pre>
+              </figure>
+            </li>
+            <li><strong>Function pointers and vtables</strong> need a concrete type, so their error sets are always explicit. That's why every <code>Io.Writer</code> vtable function returns <code>Io.Writer.Error!usize</code>, and that set is just <code>error{WriteFailed}</code> (see the diagnostics section for why it's so small).</li>
+          </ul>
+        </section>
+
+        <section class="section section--concept" id="handling-errors">
+          <h2>Handling errors: the five tools</h2>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_errors.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p2_errors.zig
+// 1. try: propagate (sugar for `catch |e| return e`)
+const port = try parsePort(s);
+
+// 2. catch with a default value
+const p1 = parsePort("") catch 8080;
+
+// 3. catch with an exhaustive switch
+const p2 = parsePort("nope") catch |err| switch (err) {
+    error.Empty =&gt; 80,
+    error.InvalidPort =&gt; 443,
+};
+
+// 4. if / else with captures
+if (parsePort("9000")) |port| {
+    // use port
+} else |err| {
+    std.debug.print("unexpected: {s}\n", .{@errorName(err)});
+}
+
+// 5. @errorName / {t} for humans
+const s = try std.fmt.bufPrint(&amp;buf, "failed: {t}", .{err}); // "failed: ConnectionRefused"</code></pre>
+          </figure>
+
+          <p>The <code>switch</code> in (3) is exhaustive over the <em>named</em> set: add an error to <code>ParseError</code> and this code stops compiling until you handle it. That's another reason to name sets. With <code>anyerror</code> you're forced into an <code>else =&gt;</code> prong and lose that check.</p>
+
+          <p><code>@errorName(err)</code> returns the name as a <code>[:0]const u8</code>. The <code>{t}</code> format specifier does the same inside <code>print</code> (it works for enums and tagged unions too).</p>
+        </section>
+
+        <section class="section section--concept" id="defer-errdefer">
+          <h2><code>defer</code>, <code>errdefer</code> and the order of things</h2>
+
+          <p>The rules:</p>
+
+          <ol>
+            <li><code>defer X</code> and <code>errdefer X</code> are <strong>registered</strong> when execution reaches them.</li>
+            <li>When the enclosing <strong>block</strong> exits, the registered ones run <strong>last-in, first-out</strong>.</li>
+            <li><code>errdefer</code> runs only when the block exits <strong>because a function returns an error</strong> (via <code>return error.X</code> or <code>try</code>).</li>
+            <li>Anything not yet reached is never registered.</li>
+          </ol>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_errors.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p2_errors.zig
+fn setupRing(log: *Log, fail_at: u8) error{Boom}!void {
+    log.add("fd ");
+    errdefer log.add("close-fd ");
+    if (fail_at == 1) return error.Boom;
+
+    log.add("map ");
+    errdefer log.add("unmap ");
+    defer log.add("tmp-free ");
+    if (fail_at == 2) return error.Boom;
+
+    log.add("ok ");
+}</code></pre>
+          </figure>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th><code>fail_at</code></th><th>log</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>0 (success)</td><td><code>fd map ok tmp-free </code></td></tr>
+                <tr><td>1</td><td><code>fd close-fd </code></td></tr>
+                <tr><td>2</td><td><code>fd map tmp-free unmap close-fd </code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <pre class="diagram"> registered (top to bottom)          runs on `return error.Boom` at fail_at == 2
+ ─────────────────────────           ─────────────────────────────────────────────
+ errdefer close-fd    ①                    ③  close-fd
+ errdefer unmap       ②                    ②  unmap
+ defer    tmp-free    ③   ── LIFO ──▶      ①  tmp-free     (runs first: registered last)</pre>
+
+          <p>This is the shape of stage 02's <code>Ring.init</code>: <code>setup</code> (fd) → <code>errdefer close</code>, <code>mmap</code> SQ ring → <code>errdefer munmap</code>, <code>mmap</code> SQEs → <code>errdefer munmap</code>, and so on. If the third step fails, the first two are undone in reverse, and on success nothing is undone. The test "many rings can be created and destroyed" (200 × init/deinit) catches a leak on any path.</p>
+
+          <p>The allocation version, which stage 00's <code>parsePorts</code> depends on:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_errors.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p2_errors.zig
+fn allocTwo(gpa: std.mem.Allocator, fail: bool) ![]u8 {
+    const a = try gpa.alloc(u8, 16);
+    errdefer gpa.free(a);
+    const b = try gpa.alloc(u8, 16);
+    defer gpa.free(b); // b is scratch: always freed
+    if (fail) return error.Unlucky;
+    return a; // caller owns `a`
+}</code></pre>
+          </figure>
+
+          <p>Delete the <code>errdefer</code> and <code>std.testing.allocator</code> fails the test with a leak report pointing at the <code>alloc</code> line. Stage 00's <code>"80,abc"</code> test is designed to catch exactly that.</p>
+
+          <p><code>errdefer</code> can also capture the error, which is useful for logging or recording <em>why</em> you're cleaning up:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_errors.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p2_errors.zig
+errdefer |err| out.* = err;</code></pre>
+          </figure>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p><code>defer</code> belongs to a <strong>block</strong>, not a function. A <code>defer</code> inside a <code>while</code> body runs at the end of <em>every iteration</em>. An <code>errdefer</code> inside an inner block <code>{ … }</code> only fires if the error leaves <em>that</em> block. Exercise 2 below tests this.</p>
+          </aside>
+        </section>
+
+        <section class="section section--concept" id="error-return-traces">
+          <h2>Error return traces</h2>
+
+          <p>A stack trace shows where you <em>are</em>. An error return trace shows <strong>the path the error took</strong> to get to where it was handled. In Debug builds, every <code>return error.X</code> and every <code>try</code> that passes an error along records its location:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_trace.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p2_trace.zig
+fn setup(entries: u32) SetupError!u32 {
+    if (entries == 0) return error.InvalidArgument; // the error is born here
+    return entries;
+}
+
+fn initRing(entries: u32) !u32 {
+    const n = try setup(entries); // ...passes through here
+    return n * 2;
+}
+
+pub fn main(init: std.process.Init) !void {
+    _ = init;
+    const cq = try initRing(0); // ...and here, then main returns it
+    std.debug.print("cq_entries={d}\n", .{cq});
+}</code></pre>
+          </figure>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">text</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">$ zig run p2_trace.zig
+error: InvalidArgument
+p2_trace.zig:8:23: 0x102d627ff in setup (p2_trace)
+    if (entries == 0) return error.InvalidArgument; // the error is born here
+                      ^
+p2_trace.zig:13:15: 0x102d5d9f7 in initRing (p2_trace)
+    const n = try setup(entries); // ...passes through here
+              ^
+p2_trace.zig:19:16: 0x102d5db2f in main (p2_trace)
+    const cq = try initRing(0); // ...and here, then main returns it
+               ^</code></pre>
+          </figure>
+
+          <p>Notes:</p>
+
+          <ul>
+            <li>It works in <strong>Debug</strong> only by default. In ReleaseSafe and ReleaseFast the same program prints just <code>error: InvalidArgument</code>.</li>
+            <li>Recording costs a few instructions per hop, with no allocation (it's a fixed-size ring of return addresses).</li>
+            <li>If you <code>catch</code> an error and return a <em>different</em> one, the trace keeps the original path, so the real root cause stays visible.</li>
+            <li><code>@errorReturnTrace()</code> gives you the trace as <code>?*std.builtin.StackTrace</code> if you want to dump it yourself (<code>std.debug.dumpErrorReturnTrace</code>).</li>
+            <li>In this course, <code>QUEST_TRACE=1 ./quest test NN</code> prints these traces for failing tests. When <code>unwrap</code> returns <code>error.BadFileDescriptor</code> five calls deep, this is how you find out which call it was.</li>
+          </ul>
+        </section>
+
+        <section class="section section--concept" id="errno">
+          <h2>From <code>-errno</code> to a Zig error (stage 01)</h2>
+
+          <p>Linux syscalls don't use <code>errno</code> as a global variable at the ABI level. That's a libc invention. The raw syscall returns <strong>one register</strong>: a success value, or a negated error number.</p>
+
+          <pre class="diagram">   usize returned by a raw syscall (64-bit)
+   0x0000_0000_0000_0000 ───────────────────────────────▶ 0xFFFF_FFFF_FFFF_F000 ─▶ 0xFFFF_FFFF_FFFF_FFFF
+   │◀──────────────── success: fd, byte count, address… ─────────────▶│◀─ -4095 … -1 ─▶│
+                                                                       ▲                 = -errno
+                                                    -4096 (0x…F000) is still SUCCESS
+                                                    (a valid, page-aligned mmap address!)</pre>
+
+          <p><code>std.os.linux.errno</code> decodes it:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">std/os/linux.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// std/os/linux.zig
+pub fn errno(r: usize) E {
+    const signed_r: isize = @bitCast(r);
+    const int = if (signed_r &gt; -4096 and signed_r &lt; 0) -signed_r else 0;
+    return @enumFromInt(int);
+}</code></pre>
+          </figure>
+
+          <p><code>E</code> is a non-exhaustive <code>enum(u16)</code> with <code>.SUCCESS = 0</code>, <code>.PERM = 1</code>, …, <code>.INVAL = 22</code>, …. Note the window: <strong>only <code>-4095..-1</code></strong> are errors. Stage 01's test <code>errnoOf: success values decode to 0</code> feeds in <code>-4096</code> and <code>0x8000_0000_0000_0000</code> to catch the "every negative is an error" shortcut.</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_errors.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p2_errors.zig
+fn fakeFailure(e: linux.E) usize {
+    return @bitCast(-@as(isize, @intFromEnum(e)));
+}
+
+const rc = fakeFailure(.INVAL);
+// rc == 0xffff_ffff_ffff_ffea   (-22 as usize)
+// linux.errno(rc) == .INVAL
+// linux.errno(3)  == .SUCCESS   (an fd)</code></pre>
+          </figure>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p><code>std.os.linux.E</code> and <code>errno</code> are plain Zig, so these tests run on your Mac even though no Linux syscall is made. Don't confuse them with <code>std.posix.E</code>, which is the <em>host</em> OS's numbering. On macOS <code>EAGAIN</code> is 35. On Linux it's 11.</p>
+          </aside>
+
+          <h3>Mapping errno onto your own error set</h3>
+
+          <p><code>std.posix</code> wraps syscalls with one exhaustive <code>switch</code> per call. Here's <code>std.posix.mmap</code>, abridged:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">std/posix.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// std/posix.zig (abridged)
+switch (err) {
+    .SUCCESS =&gt; unreachable,
+    .ACCES =&gt; return error.AccessDenied,
+    .PERM =&gt; return error.PermissionDenied,
+    .AGAIN =&gt; return error.LockedMemoryLimitExceeded,
+    .BADF =&gt; unreachable, // Always a race condition.
+    .INVAL =&gt; unreachable, // Invalid parameters to mmap()
+    .NOMEM =&gt; return error.OutOfMemory,
+    else =&gt; return unexpectedErrno(err),
+}</code></pre>
+          </figure>
+
+          <p>Here's the same pattern for an imaginary "open a socket" call with a small error set:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_errors.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p2_errors.zig
+const SocketError = error{ AccessDenied, ProcessFdQuotaExceeded, AddressFamilyNotSupported, Unexpected };
+
+fn socketResult(rc: usize) SocketError!i32 {
+    return switch (linux.errno(rc)) {
+        .SUCCESS =&gt; @intCast(rc),
+        .ACCES, .PERM =&gt; error.AccessDenied,
+        .MFILE =&gt; error.ProcessFdQuotaExceeded,
+        .AFNOSUPPORT =&gt; error.AddressFamilyNotSupported,
+        .FAULT =&gt; unreachable, // we never pass a bad pointer: that's our bug, not the world's
+        else =&gt; error.Unexpected,
+    };
+}</code></pre>
+          </figure>
+
+          <p>Stage 01's <code>sys.unwrap</code> is this function with a different table (the one documented on <code>sys.Error</code>), returning <code>usize</code> so every wrapper (<code>setup</code>, <code>enter</code>, <code>mmapShared</code>) can share it. One design choice in the course differs from <code>std.posix</code>: <code>sys.Error</code> maps <code>EINVAL</code> and <code>EFAULT</code> to real errors (<code>InvalidArgument</code>, <code>BadAddress</code>) instead of <code>unreachable</code>. That's because the tests <em>provoke</em> them on purpose (<code>setup(0)</code> must return <code>error.InvalidArgument</code>), and while you're learning a new ABI, a readable error beats a panic.</p>
+
+          <h3>The same convention, inside a CQE</h3>
+
+          <p>io_uring completions report results in <code>cqe.res: i32</code>, with the same <code>-errno</code> convention but in 32 bits. To reuse a <code>usize</code> decoder you have to <strong>sign-extend</strong>:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_errors.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p2_errors.zig
+const res: i32 = -9; // EBADF
+const wrong: usize = @as(u32, @bitCast(res)); // zero-extended: 0x00000000_fffffff7
+const right: usize = @bitCast(@as(isize, res)); // sign-extended
+// linux.errno(wrong) == .SUCCESS   &lt;- looks like success!
+// linux.errno(right) == .BADF</code></pre>
+          </figure>
+
+          <p>That's the "i32 <code>res</code> not sign-extended" gotcha in stage 03's <code>cqeResult</code>.</p>
+        </section>
+
+        <section class="section section--concept" id="unreachable">
+          <h2><code>unreachable</code> or an error?</h2>
+
+          <p><code>unreachable</code> is a promise to the compiler: <em>this can't happen</em>. In Debug and ReleaseSafe, breaking the promise panics with a stack trace. In ReleaseFast it's <strong>undefined behaviour</strong>: the optimizer assumes the branch is dead and may delete the checks around it.</p>
+
+          <p>Use this to decide:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>The condition means…</th><th>Use</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>The outside world did something (file missing, peer reset, out of fds, kernel too old)</td><td><strong>an error</strong>: the caller can react</td></tr>
+                <tr><td><em>Your own code</em> broke an invariant (index past <code>entries</code>, double <code>deinit</code>, a <code>user_data</code> tag you never encoded)</td><td><strong><code>unreachable</code></strong> or <code>std.debug.assert</code></td></tr>
+                <tr><td>An errno that "can't happen" because of how you call the syscall (<code>EFAULT</code> when you pass <code>&amp;local</code>, <code>EBADF</code> on an fd you own)</td><td><code>unreachable</code>, as <code>std.posix</code> does, <em>if</em> you're sure; otherwise map it to <code>Unexpected</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p><code>std.debug.assert(cond)</code> is just <code>if (!cond) unreachable;</code>, which is why assertions are free in ReleaseFast and <em>also</em> act as optimizer hints there. <code>ring.zig</code> has natural candidates: <code>assert(std.math.isPowerOfTwo(entries))</code> after <code>setup</code>, or <code>assert(self.sqe_tail -% head &lt;= entries)</code>.</p>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p>A handy test: "would I want to show this to a user?" <code>error.ConnectionRefused</code> is a message for the user. "The SQ indirection array disagrees with sqe_tail" is a message for <em>you</em>, at 2 a.m., with a stack trace. Errors are for the first kind. Assertions are for the second.</p>
+          </aside>
+        </section>
+
+        <section class="section section--concept" id="diagnostics">
+          <h2>Errors carry no payload: diagnostics</h2>
+
+          <p>A Zig error is a <code>u16</code>. It can't carry "line 3, column 7" or "errno 22 from <code>io_uring_enter</code>". That's deliberate: errors stay cheap, never allocate, and always fit in a register. When the caller needs more, the API provides a place to put it.</p>
+
+          <p><strong>Pattern 1: an optional diagnostics out-parameter.</strong></p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_errors.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p2_errors.zig
+const Diagnostics = struct {
+    /// 0-based index of the bad item in the list.
+    index: usize = 0,
+    /// The offending text (points into the caller's input).
+    item: []const u8 = "",
+};
+
+fn parsePortList(
+    gpa: std.mem.Allocator,
+    csv: []const u8,
+    diag: ?*Diagnostics,
+) (ParseError || std.mem.Allocator.Error)![]u16 {
+    var list: std.ArrayList(u16) = .empty;
+    errdefer list.deinit(gpa);
+    var it = std.mem.splitScalar(u8, csv, ',');
+    var i: usize = 0;
+    while (it.next()) |raw| : (i += 1) {
+        const item = std.mem.trim(u8, raw, " ");
+        const port = parsePort(item) catch |err| {
+            if (diag) |d| d.* = .{ .index = i, .item = item };
+            return err;
+        };
+        try list.append(gpa, port);
+    }
+    return list.toOwnedSlice(gpa);
+}</code></pre>
+          </figure>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_errors.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p2_errors.zig
+var diag: Diagnostics = .{};
+try testing.expectError(error.InvalidPort, parsePortList(gpa, "80, 443, 8o8o, 9000", &amp;diag));
+// diag.index == 2, diag.item == "8o8o"</code></pre>
+          </figure>
+
+          <p><code>std</code> does this in several places: <code>std.json.Diagnostics</code> (line and column of a parse error), <code>std.zon.parse.Diagnostics</code>, and the build system's error bundles.</p>
+
+          <p><strong>Pattern 2: details on the stateful object.</strong> <code>Io.Writer.Error</code> is just <code>error{WriteFailed}</code>. Its doc comment says <em>"See the <code>Writer</code> implementation for detailed diagnostics."</em> For example, <code>Io.File.Writer</code> keeps the underlying OS error in a field (<code>err</code>), and the stream reader does the same. The interface stays tiny and non-generic, and the implementation that knows the details records them. Your own <code>Ring</code> could do the same with a <code>last_errno: u16</code> field.</p>
+
+          <p><strong>Pattern 3: make failure a value.</strong> If "failure" is an ordinary result (a probe that finds a closed port, a CQE that says <code>-ECONNREFUSED</code>), it isn't exceptional, so don't model it as an error:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_errors.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p2_errors.zig
+const Probe = union(enum) {
+    open: u16,
+    closed: struct { port: u16, errno: linux.E },
+};</code></pre>
+          </figure>
+
+          <p>Stage 06 and 07 make this choice all the time. A <code>-ECONNRESET</code> on a RECV is not a reason to unwind <code>Proxy.run</code>. It's an event for that one session's state machine to handle. Use <code>try</code> for "this function can't continue", and a value for "this connection is done".</p>
+        </section>
+
+        <section class="section section--task" id="try-it">
+          <h2>Try it</h2>
+
+          <h3>Exercise 1: retry on <code>EINTR</code></h3>
+
+          <p>Write <code>retryIntr(comptime f: anytype, args: anytype) usize</code> that calls a raw-syscall-style function (returning <code>usize</code>) and repeats the call while it fails with <code>EINTR</code>. Stage 03's <code>submitAndWait</code> needs this behaviour for <code>io_uring_enter</code>. Test it with a fake syscall that fails twice before succeeding.</p>
+
+          <div class="hint-stack">
+            <details class="hint" data-tier="3">
+              <summary>Answer</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_exercises.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// examples/p2_exercises.zig
+fn retryIntr(comptime f: anytype, args: anytype) usize {
+    while (true) {
+        const rc = @call(.auto, f, args);
+        if (linux.errno(rc) != .INTR) return rc;
+    }
+}
+
+var calls: u32 = 0;
+fn flakySyscall(x: usize) usize {
+    calls += 1;
+    if (calls &lt; 3) return @bitCast(-@as(isize, @intFromEnum(linux.E.INTR)));
+    return x;
+}
+// retryIntr(flakySyscall, .{@as(usize, 7)}) == 7, calls == 3</code></pre>
+                </figure>
+
+                <p>Note that it retries <strong>before</strong> decoding into your error set. Once <code>EINTR</code> has become <code>error.Interrupted</code>, the retry logic would need to sit in every caller instead.</p>
+              </div>
+            </details>
+          </div>
+
+          <h3>Exercise 2: predict the output</h3>
+
+          <p>What does <code>mark</code> record for <code>puzzle(false)</code> and for <code>puzzle(true)</code>?</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p2_exercises.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p2_exercises.zig
+fn puzzle(fail: bool) !void {
+    defer mark('A');
+    errdefer mark('B');
+    {
+        defer mark('C');
+        mark('D');
+    }
+    errdefer mark('E');
+    if (fail) return error.Nope;
+    mark('F');
+}</code></pre>
+          </figure>
+
+          <div class="hint-stack">
+            <details class="hint" data-tier="3">
+              <summary>Answer</summary>
+              <div class="hint__body">
+                <ul>
+                  <li><code>puzzle(false)</code> → <strong><code>DCFA</code></strong>. The inner block's <code>defer</code> runs when <em>that block</em> ends (<code>D</code> then <code>C</code>). Then <code>F</code>, then the function-level <code>defer</code> <code>A</code>. No <code>errdefer</code> runs.</li>
+                  <li><code>puzzle(true)</code> → <strong><code>DCEBA</code></strong>. Same <code>DC</code>, then the error return unwinds in LIFO order: <code>E</code> (registered last), <code>B</code>, <code>A</code>.</li>
+                </ul>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section section--hints" id="pitfalls">
+          <h2>Pitfalls</h2>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Every "negative" usize is an error.</strong> Only <code>-4095..-1</code> are. A high address returned by <code>mmap</code> can have its top bit set. Use <code>std.os.linux.errno</code> or a check with exactly those bounds.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Forgetting <code>errdefer</code> after a successful acquire.</strong> The pattern is <em>acquire → <code>errdefer</code> release → next step</em>, one pair per resource, in that order. Put the <code>errdefer</code> <em>before</em> a fallible step and it can release something you never acquired. Skip it and you leak fds, mappings or memory, which the course's leak-checking allocator and the 200-ring test will catch.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong><code>catch unreachable</code> as a shortcut.</strong> <code>parseInt(...) catch unreachable</code> on user input is a crash in Debug and undefined behaviour in ReleaseFast. Only use it when you can say <em>why</em> it can't fail (for example a comptime-known literal).</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Swallowing errors with <code>catch {}</code>.</strong> It's fine on a best-effort <code>flush</code> in a <code>defer</code> (as in <code>main.zig</code>), but almost never anywhere else. If you really mean "ignore", leave a comment explaining why.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Zero- versus sign-extension of <code>cqe.res</code>.</strong> <code>@as(usize, @as(u32, @bitCast(res)))</code> turns <code>-9</code> into a huge "success". Go through <code>isize</code>.</p>
+          </aside>
+        </section>
+
+        <section class="section section--reading" id="further-reading">
+          <h2>Further reading</h2>
+          <ul class="reading-list">
+            <li>Zig Language Reference (0.16.0): <strong>Errors</strong> → <em>Error Set Type</em>, <em>The Global Error Set</em>, <em>Error Union Type</em>, <em>catch</em>, <em>try</em>, <em>errdefer</em>, <em>Merging Error Sets</em>, <em>Inferred Error Sets</em>, <em>Error Return Traces</em>; plus <strong>unreachable</strong>, <strong>@errorName</strong>, <strong>@errorCast</strong>, <strong>@errorReturnTrace</strong>. <a href="https://ziglang.org/documentation/0.16.0/#Errors" target="_blank" rel="noopener">https://ziglang.org/documentation/0.16.0/#Errors</a></li>
+            <li>std source (local):
+              <ul>
+                <li><code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/os/linux.zig</code>: <code>errno()</code> and the per-arch <code>E</code> enum</li>
+                <li><code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/posix.zig</code>: <code>mmap</code>, <code>munmap</code>, <code>unexpectedErrno</code>; dozens of errno → error-set switches to compare with yours</li>
+                <li><code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/json/Scanner.zig</code> and <code>std/zon/parse.zig</code>: <code>Diagnostics</code> out-parameters</li>
+                <li><code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/Io/Writer.zig</code>: <code>Error = error{WriteFailed}</code> and the "see the implementation for diagnostics" convention</li>
+              </ul>
+            </li>
+            <li><code>man 2 syscall</code> (the "Return value" section), <code>man 3 errno</code> and <code>man 2 io_uring_enter</code> ("Errors") for the kernel side of the convention.</li>
+          </ul>
+
+          <div class="checkpoint-card">
+            <p class="checkpoint-card__label">Finished reading?</p>
+            <div class="checkpoint-card__actions">
+              <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark primer read</button>
+              <small>Marks this primer done on this device.</small>
+            </div>
+          </div>
+        </section>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Primer navigation">
+        <a class="stage-nav__link stage-nav__link--prev" href="p1-interfaces.html">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">P1 · Interfaces</span>
+        </a>
+        <a class="stage-nav__link stage-nav__link--next" href="p3-pointers-layout.html">
+          <span class="stage-nav__dir">Next →</span>
+          <span class="stage-nav__title">P3 · Pointers &amp; layout</span>
+        </a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="../index.html">Course home</a></p>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,656 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>P4 · Atomics &amp; the memory model — Proxy Quest</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/lesson.js" defer></script>
+</head>
+<body data-stage="primers/p4">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="../index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li>Zig Primers</li>
+          <li aria-current="page">P4</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Course stages">
+      <nav aria-label="Zig primers">
+        <p class="sidebar__title">ZIG PRIMERS</p>
+        <ol class="stage-list">
+          <li class="stage-item" data-stage="primers/p1"><a href="p1-interfaces.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P1</span><span class="stage-name">Interfaces</span></a></li>
+          <li class="stage-item" data-stage="primers/p2"><a href="p2-errors.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P2</span><span class="stage-name">Errors in depth</span></a></li>
+          <li class="stage-item" data-stage="primers/p3"><a href="p3-pointers-layout.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P3</span><span class="stage-name">Pointers &amp; layout</span></a></li>
+          <li class="stage-item is-current" data-stage="primers/p4"><a href="p4-atomics.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P4</span><span class="stage-name">Atomics &amp; memory model</span></a></li>
+          <li class="stage-item" data-stage="primers/p5"><a href="p5-comptime.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P5</span><span class="stage-name">comptime &amp; generics</span></a></li>
+          <li class="stage-item" data-stage="primers/p6"><a href="p6-allocators.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P6</span><span class="stage-name">Allocators</span></a></li>
+          <li class="stage-item" data-stage="primers/p7"><a href="p7-async-io.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P7</span><span class="stage-name">Async I/O (std.Io)</span></a></li>
+          <li class="stage-item" data-stage="primers/p8"><a href="p8-packed-bits.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P8</span><span class="stage-name">Packed structs &amp; bits</span></a></li>
+        </ol>
+        <p><small><a href="../01-xray/00-zig-catchup.html">← Back to Project 1 · X-Ray</a></small></p>
+        <p><small><a href="../index.html">Course home</a></small></p>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">PRIMER P4</p>
+          <h1>Atomics &amp; the memory model</h1>
+          <p class="lesson-meta"><span>Zig Primers</span><span class="meta-time">~25 min</span></p>
+          <ul class="chips">
+            <li class="chip">@atomicLoad / @atomicStore / @atomicRmw</li>
+            <li class="chip">std.atomic.Value</li>
+            <li class="chip">acquire / release</li>
+            <li class="chip">happens-before</li>
+            <li class="chip">x86 TSO vs arm64</li>
+            <li class="chip">false sharing</li>
+          </ul>
+          <p>Used in: <a href="../01-xray/03-first-light-nop.html">Stage 03 · First light: NOP</a>, <a href="../01-xray/04-batching-and-pressure.html">Stage 04 · Batching &amp; pressure</a>, <a href="../01-xray/08-xray-vision.html">Stage 08 · X-Ray vision</a></p>
+        </header>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+        <p>In stage 03 you'll write an SQE into shared memory and then bump a counter, and a kernel thread <em>on another CPU core</em> will see the counter, read your SQE and run it. Stage 03's spec says: <strong>release</strong> on the SQ tail store, <strong>acquire</strong> on the CQ tail load. This primer explains why it's exactly those two, what goes wrong without them, and why your arm64 Mac is a better place to learn this than an x86 laptop.</p>
+
+        <p>The running example is a single-producer/single-consumer (SPSC) ring buffer, which is io_uring's SQ and CQ in miniature. You'll also run two real <strong>litmus tests</strong> that catch your CPU reordering memory operations.</p>
+
+        <figure class="codeblock">
+          <figcaption class="codeblock__header"><span class="codeblock__file">sh</span>
+            <button type="button" class="copy-btn">Copy</button></figcaption>
+          <pre><code class="language-sh">cd lessons/_content/primers/examples
+zig test p4_atomics.zig
+zig run -OReleaseFast p4_litmus.zig        # store buffering
+zig run -OReleaseFast p4_litmus_mp.zig     # message passing (arm64 shows reordering)
+zig run -OReleaseFast p4_false_sharing.zig</code></pre>
+        </figure>
+
+        <section class="section section--goal" id="tldr">
+          <h2>TL;DR</h2>
+          <ul>
+            <li>Without atomics, <strong>the compiler and the CPU can both reorder</strong> your memory accesses, and a plain read racing with a plain write is undefined behaviour. Atomics give you indivisible accesses <em>plus</em> ordering guarantees.</li>
+            <li><strong>release</strong> (on a store) means "everything I wrote before this is visible to whoever <em>acquires</em> this value". <strong>acquire</strong> (on a load) means "nothing after this may happen before it". A release store read by an acquire load creates a <strong>happens-before</strong> edge.</li>
+            <li>SPSC ring: the producer writes the slot with plain stores, then does a <code>release</code> store of <code>tail</code>. The consumer does an <code>acquire</code> load of <code>tail</code>, then reads the slot. The mirror image (<code>release</code> on <code>head</code> after reading, <code>acquire</code> on <code>head</code> before writing) stops the producer from overwriting a slot that's still being read. io_uring is two of these rings.</li>
+            <li><strong>x86 is TSO</strong>: the hardware already keeps almost everything in order except store→load, so acquire and release cost nothing and broken code often <em>works</em>. <strong>arm64 is weakly ordered</strong>: monotonic accesses really do get reordered. On an M-series Mac the message-passing test below catches it dozens of times per 500k runs.</li>
+            <li>Variables written by different cores should sit on <strong>different cache lines</strong> (<code>align(std.atomic.cache_line)</code>, which is 128 on aarch64 and x86_64 in Zig 0.16). Otherwise you get false sharing, about 5× slower in the benchmark below.</li>
+          </ul>
+        </section>
+
+        <section class="section section--concept" id="what-can-go-wrong-without-atomics">
+          <h2>What can go wrong without atomics</h2>
+          <p>Look at a producer and consumer with plain variables:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">text</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">// producer                     // consumer
+slot = 42;                      while (tail == 0) {}   // spin
+tail = 1;                       use(slot);</code></pre>
+          </figure>
+
+          <p>There are three separate ways this breaks:</p>
+          <ol>
+            <li><strong>The compiler reorders.</strong> The two producer stores go to different addresses with no dependency between them, so the optimizer may emit them in either order. On the consumer side it may <strong>hoist</strong> the <code>tail</code> load out of the loop. Nothing in the loop writes <code>tail</code>, so as far as the optimizer knows it can't change, and the loop never ends.</li>
+            <li><strong>The CPU reorders.</strong> Even if the instructions are in order, a weakly ordered core (arm64) can make the <code>tail</code> store visible to other cores <em>before</em> the <code>slot</code> store, or satisfy the consumer's <code>slot</code> load <em>before</em> its <code>tail</code> load.</li>
+            <li><strong>Data races are UB.</strong> In Zig's model (inherited from C11/LLVM), a non-atomic access that races with a write is undefined behaviour. Even "it's just a u32, it can't tear" is not something you're allowed to rely on.</li>
+          </ol>
+
+          <p>Atomic operations fix all three: they're indivisible, the compiler won't remove or merge them, and the <strong>ordering</strong> you specify limits how <em>other</em> memory accesses can move around them.</p>
+        </section>
+
+        <section class="section section--concept" id="the-toolbox">
+          <h2>The toolbox</h2>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p4_atomics.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p4_atomics.zig
+var x: u32 = 0;
+@atomicStore(u32, &amp;x, 5, .release);
+_ = @atomicLoad(u32, &amp;x, .acquire); // 5
+
+const old = @atomicRmw(u32, &amp;x, .Add, 3, .monotonic); // returns the OLD value (5); x is now 8
+
+// cmpxchg returns null on success, the current value on failure.
+@cmpxchgStrong(u32, &amp;x, 8, 100, .acq_rel, .monotonic); // null: x == 100
+@cmpxchgStrong(u32, &amp;x, 8, 200, .acq_rel, .monotonic); // 100: failed, x unchanged</code></pre>
+          </figure>
+
+          <ul>
+            <li><code>@atomicRmw</code> ops: <code>.Xchg</code>, <code>.Add</code>, <code>.Sub</code>, <code>.And</code>, <code>.Nand</code>, <code>.Or</code>, <code>.Xor</code>, <code>.Max</code>, <code>.Min</code> (see <code>std.builtin.AtomicRmwOp</code>).</li>
+            <li><code>@cmpxchgWeak</code> may fail <strong>spuriously</strong> (it's allowed to report failure even when the value matched). On arm64 without LSE atomics it compiles to an LL/SC pair (<code>ldaxr</code>/<code>stlxr</code>) that can lose its reservation. Use it in a loop:</li>
+          </ul>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p4_atomics.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p4_atomics.zig
+/// The classic CAS loop: atomically apply any function.
+fn atomicSaturatingInc(p: *u32, limit: u32) bool {
+    var cur = @atomicLoad(u32, p, .monotonic);
+    while (cur &lt; limit) {
+        cur = @cmpxchgWeak(u32, p, cur, cur + 1, .monotonic, .monotonic) orelse return true;
+    }
+    return false;
+}</code></pre>
+          </figure>
+
+          <ul>
+            <li><strong>No <code>@fence</code>.</strong> Zig 0.16 has no standalone fence builtin (<code>error: invalid builtin function: '@fence'</code>). You put the ordering on the operation itself, which is almost always clearer anyway.</li>
+          </ul>
+
+          <h3><code>std.atomic.Value(T)</code></h3>
+          <p>A thin <code>extern struct { raw: T }</code> wrapper whose methods are the builtins. It's nice because plain access becomes awkward (<code>v.raw</code>), so you can't <em>accidentally</em> do a non-atomic read:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p4_atomics.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p4_atomics.zig
+var v: std.atomic.Value(u64) = .init(0);
+_ = v.fetchAdd(10, .monotonic);
+v.store(v.load(.monotonic) * 2, .monotonic); // NOT atomic as a whole: fine single-threaded
+_ = v.swap(0, .acq_rel); // 20</code></pre>
+          </figure>
+
+          <p>The io_uring head and tail are kernel-defined <code>u32</code>s inside a mapping, and your <code>SubmissionQueue</code> holds them as <code>head: *u32</code>. So in <code>ring.zig</code> you'll use the builtins directly on those pointers. Use <code>Value</code> for your own shared state.</p>
+        </section>
+
+        <section class="section section--concept" id="the-orderings">
+          <h2>The orderings</h2>
+          <p><code>std.builtin.AtomicOrder</code> has six members. From weakest to strongest:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>Ordering</th><th>Allowed on</th><th>Guarantees</th><th>C++ name</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>.unordered</code></td><td>load, store</td><td>no tearing, nothing else</td><td>(LLVM only)</td></tr>
+                <tr><td><code>.monotonic</code></td><td>all</td><td>atomic, and a single total order <em>for this one variable</em></td><td><code>relaxed</code></td></tr>
+                <tr><td><code>.acquire</code></td><td>load, RMW</td><td>later reads/writes can't move <strong>before</strong> it</td><td><code>acquire</code></td></tr>
+                <tr><td><code>.release</code></td><td>store, RMW</td><td>earlier reads/writes can't move <strong>after</strong> it</td><td><code>release</code></td></tr>
+                <tr><td><code>.acq_rel</code></td><td>RMW</td><td>both</td><td><code>acq_rel</code></td></tr>
+                <tr><td><code>.seq_cst</code></td><td>all</td><td>acq/rel <strong>plus</strong> one global order of all seq_cst ops</td><td><code>seq_cst</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>The compiler checks the combinations: <code>@atomicStore</code> with <code>.acquire</code> gives <code>error: @atomicStore atomic ordering must not be acquire or acq_rel</code>, and <code>@atomicLoad</code> with <code>.release</code> is rejected the same way. A store has nothing "after it" to keep from moving up, and a load has nothing "before it" to publish.</p>
+
+          <p>The picture to keep in your head is <strong>one-way barriers</strong>:</p>
+
+          <pre class="diagram">          ───── program order ────▶
+
+   ... a ... b ...  [RELEASE store X]  ... c ...
+   a, b may NOT sink below it ▲         c MAY move up above it
+                                        (release is a "roach motel": things can check in, not out)
+
+   ... d ...  [ACQUIRE load X]  ... e ... f ...
+   d MAY move down below it         e, f may NOT float above it ▼</pre>
+
+          <h3>Happens-before</h3>
+          <p>The key rule:</p>
+
+          <blockquote>
+            <p>If thread A does a <strong>release</strong> store to X, and thread B does an <strong>acquire</strong> load from X that <strong>reads the value A stored</strong>, then everything A did before the store <em>happens-before</em> everything B does after the load.</p>
+          </blockquote>
+
+          <pre class="diagram">   Thread A (producer)                       Thread B (consumer)
+   ───────────────────                       ───────────────────
+   data = {1,2,3,4}          (1)
+          │ sequenced-before
+          ▼
+   ready.store(true, .release) (2) ──── synchronizes-with ────▶ ready.load(.acquire) == true (3)
+                                                                       │ sequenced-before
+                                                                       ▼
+                                                                sum = data[0]+…+data[3]   (4)
+
+   (1) → (2) → (3) → (4)   so (1) happens-before (4): B must see {1,2,3,4}. sum == 10, always.</pre>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p4_atomics.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p4_atomics.zig
+const Mailbox = struct {
+    data: [4]u64 = .{ 0, 0, 0, 0 }, // plain, non-atomic memory
+    ready: std.atomic.Value(bool) = .init(false),
+};
+
+fn sender(m: *Mailbox) void {
+    m.data = .{ 1, 2, 3, 4 }; // (1) plain writes
+    m.ready.store(true, .release); // (2) publish
+}
+
+fn receiver(m: *Mailbox, out: *u64) void {
+    while (!m.ready.load(.acquire)) std.atomic.spinLoopHint(); // (3) acquire
+    out.* = m.data[0] + m.data[1] + m.data[2] + m.data[3]; // (4) guaranteed to see (1)
+}</code></pre>
+          </figure>
+
+          <p>Two important details:</p>
+          <ul>
+            <li>The payload (<code>data</code>) is <strong>not</strong> atomic. The release/acquire pair on the <em>flag</em> is what makes the plain accesses safe. That's the whole point: one atomic pair protects any amount of plain data, and this is exactly how an SQE (64 plain bytes) gets protected by one <code>u32</code> tail.</li>
+            <li>The edge only exists if B <strong>reads the value A wrote</strong> (or a later one). An acquire load that sees the old value synchronizes with nothing.</li>
+          </ul>
+        </section>
+
+        <section class="section section--concept" id="the-spsc-ring-io-uring-in-miniature">
+          <h2>The SPSC ring: io_uring in miniature</h2>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p4_atomics.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p4_atomics.zig
+pub fn SpscRing(comptime T: type, comptime capacity: u32) type {
+    std.debug.assert(std.math.isPowerOfTwo(capacity));
+    return struct {
+        const Self = @This();
+        const mask = capacity - 1;
+
+        // Each index on its own cache line: the producer hammers `tail`, the
+        // consumer hammers `head`. Sharing a line would ping-pong it between cores.
+        head: u32 align(std.atomic.cache_line) = 0, // written by consumer only
+        tail: u32 align(std.atomic.cache_line) = 0, // written by producer only
+        slots: [capacity]T align(std.atomic.cache_line) = undefined,
+
+        /// Producer side (think: you, filling SQEs).
+        pub fn push(self: *Self, item: T) bool {
+            const tail = self.tail; // our own variable: a plain read is fine
+            const head = @atomicLoad(u32, &amp;self.head, .acquire); // (A) see consumer's frees
+            if (tail -% head == capacity) return false; // full
+            self.slots[tail &amp; mask] = item; // (B) plain write of the payload
+            @atomicStore(u32, &amp;self.tail, tail +% 1, .release); // (C) publish (B)
+            return true;
+        }
+
+        /// Consumer side (think: the kernel reading SQEs, or you reading CQEs).
+        pub fn pop(self: *Self) ?T {
+            const head = self.head; // our own variable
+            const tail = @atomicLoad(u32, &amp;self.tail, .acquire); // (D) pairs with (C)
+            if (tail == head) return null; // empty
+            const item = self.slots[head &amp; mask]; // (E) guaranteed to see (B)
+            @atomicStore(u32, &amp;self.head, head +% 1, .release); // (F) slot may be reused, pairs with (A)
+            return item;
+        }
+    };
+}</code></pre>
+          </figure>
+
+          <p>There are two happens-before edges, one in each direction:</p>
+
+          <pre class="diagram">        PRODUCER                                            CONSUMER
+   ┌─────────────────────────┐                      ┌─────────────────────────┐
+   │ (A) head ← load.acquire ◀──────────────────────┤ (F) head.store.release  │  "I'm done reading
+   │      │                  │   edge 2: free slot  │      ▲                  │   slot h, reuse it"
+   │      ▼                  │                      │      │                  │
+   │ (B) slots[t &amp; mask] = x │                      │ (E) x = slots[h &amp; mask] │
+   │      │                  │                      │      ▲                  │
+   │      ▼                  │   edge 1: publish    │      │                  │
+   │ (C) tail.store.release  ├──────────────────────▶ (D) tail ← load.acquire │  "slot t is ready,
+   └─────────────────────────┘                      └─────────────────────────┘   read it"
+
+   edge 1 (C→D): the consumer's read (E) sees the producer's write (B).
+   edge 2 (F→A): the producer's next write into that slot (B') can't clobber the read (E).</pre>
+
+          <p>Each edge needs <strong>both</strong> ends. Make (C) <code>.monotonic</code> and the CPU may publish the tail before the slot. Make (D) <code>.monotonic</code> and the consumer's CPU may load the slot <em>before</em> the tail, getting stale data even though the tail looks fine. Edge 2 is easy to forget, because the bug only shows when the ring is <strong>full</strong> and the producer wraps onto a slot the consumer is still copying out.</p>
+
+          <p>The test pushes a million sequential numbers through a 256-slot ring between two threads and checks that they arrive in order:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p4_atomics.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p4_atomics.zig
+test "SpscRing: a million items across two threads, in order" {
+    const r = try testing.allocator.create(SpscRing(u64, 256));
+    defer testing.allocator.destroy(r);
+    r.* = .{};
+    var ok = false;
+    const c = try std.Thread.spawn(.{}, consumer, .{ r, &amp;ok });
+    const p = try std.Thread.spawn(.{}, producer, .{r});
+    p.join();
+    c.join();
+    try testing.expect(ok);
+}</code></pre>
+          </figure>
+
+          <h3>Free-running counters</h3>
+          <p><code>head</code> and <code>tail</code> are <strong>never masked when stored</strong>. They count forever and wrap at 2³², and only the <em>index</em> is masked (<code>tail &amp; mask</code>). Wrapping subtraction (<code>tail -% head</code>) still gives the right occupancy across the wrap:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p4_atomics.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p4_atomics.zig
+var r: SpscRing(u8, 8) = .{ .head = std.math.maxInt(u32) - 2, .tail = std.math.maxInt(u32) - 2 };
+for (0..6) |i| try testing.expect(r.push(@intCast(i)));
+try testing.expect(r.tail &lt; r.head); // tail wrapped past 0, head hasn't
+try testing.expectEqual(@as(u32, 6), r.tail -% r.head);</code></pre>
+          </figure>
+
+          <p>If you stored masked indices, <code>head == tail</code> would mean both "empty" and "full". With free-running counters, empty is <code>tail -% head == 0</code> and full is <code>tail -% head == capacity</code>. That only works because capacity is a power of two that divides 2³², which is why io_uring rounds <code>entries</code> up to a power of two (stage 01). The stage 03 test "1000 NOPs through a 4-entry ring" catches masked stores.</p>
+        </section>
+
+        <section class="section section--concept" id="mapping-it-onto-io-uring">
+          <h2>Mapping it onto io_uring</h2>
+          <p>io_uring is two SPSC rings with the roles swapped:</p>
+
+          <pre class="diagram">                    SQ ring (you → kernel)                  CQ ring (kernel → you)
+                ┌───────────────────────────┐          ┌───────────────────────────┐
+   producer     │ YOU                       │          │ KERNEL                    │
+                │  getSqe:  head ← acquire  │  (A)     │  smp_load_acquire(head)   │
+                │  write SQE fields (plain) │  (B)     │  write CQE                │
+                │  flushSq: tail → release  │  (C)     │  smp_store_release(tail)  │
+                ├───────────────────────────┤          ├───────────────────────────┤
+   consumer     │ KERNEL                    │          │ YOU                       │
+                │  smp_load_acquire(tail)   │  (D)     │  peekCqe: tail ← acquire  │
+                │  read SQE                 │  (E)     │  read CQE (plain)         │
+                │  smp_store_release(head)  │  (F)     │  cqAdvance: head → release│
+                └───────────────────────────┘          └───────────────────────────┘</pre>
+
+          <p>So the stage 03/04 orderings follow directly from the SPSC ring:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>Your code</th><th>Ordering</th><th>Why</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>flushSq</code>: store <code>sq.tail</code></td><td><strong>release</strong></td><td>the kernel must see fully written SQEs (and the <code>array</code> entries) before it sees the new tail</td></tr>
+                <tr><td><code>getSqe</code>, <code>sqPending</code>: load <code>sq.head</code></td><td><strong>acquire</strong></td><td>the kernel has finished reading the SQEs before the slot that you're about to overwrite is reported as free</td></tr>
+                <tr><td><code>peekCqe</code>, <code>cqReady</code>: load <code>cq.tail</code></td><td><strong>acquire</strong></td><td>your CQE reads can't be satisfied before you've seen the tail that covers them</td></tr>
+                <tr><td><code>cqAdvance</code>: store <code>cq.head</code></td><td><strong>release</strong></td><td>your CQE reads complete before the kernel is told it can reuse those slots</td></tr>
+                <tr><td><code>cqOverflowFlag</code>: load <code>sq.flags</code></td><td><strong>acquire</strong></td><td>the kernel's flag update is published the same way</td></tr>
+                <tr><td><code>sample()</code> (stage 08)</td><td><strong>acquire</strong> loads only</td><td>a read-only snapshot; it may be slightly stale, which is fine for a dashboard</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>Why not just use <code>.seq_cst</code> everywhere? It would be correct but slower (on x86 a seq_cst store is an <code>xchg</code>, a full barrier), and it hides <em>which</em> edges matter. Here the only cross-thread communication is these one-directional handoffs, which is the textbook release/acquire case.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p>Stage 03's spec admits the orderings are "not testable": the bug is a rare timing window. On x86 the hardware never shows it. On arm64 it's rare in this workload because the kernel only reads your tail after you've made an <code>io_uring_enter</code> syscall, thousands of cycles later, by which time your stores have long since become visible. The timing hides the bug. It doesn't fix it. It becomes real in Project 5 with <strong>SQPOLL</strong>, where a kernel thread polls your tail <em>without</em> any syscall. There, the "does the kernel need waking" check (store tail, then load <code>IORING_SQ_NEED_WAKEUP</code>) is a store→load pattern that even release/acquire doesn't cover. liburing uses a full barrier at that point. See the store-buffering test below.</p>
+          </aside>
+        </section>
+
+        <section class="section section--concept" id="your-hardware-x86-tso-vs-arm64">
+          <h2>Your hardware: x86 TSO vs arm64</h2>
+          <p><strong>x86-64 is TSO (Total Store Order).</strong> Each core writes through a FIFO store buffer, and the only reordering other cores can observe is <strong>a store followed by a load to a different address</strong> (the load can complete while the store is still buffered). Load→load, store→store and load→store all stay in order. So acquire and release are free on x86, both compiling to plain <code>mov</code>. That also means a missing acquire or release on x86 is <em>only</em> a compiler-reordering bug, which often doesn't show up.</p>
+
+          <p><strong>arm64 is weakly ordered.</strong> Without barriers, the hardware may reorder <em>any</em> pair of independent accesses. Acquire and release become real instructions.</p>
+
+          <p>Here's what Zig 0.16 emits for each ordering (<code>zig build-obj -OReleaseFast -femit-asm</code>, checked on this machine):</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>Operation</th><th>x86_64</th><th>aarch64 (Apple M, macOS target)</th><th>aarch64-linux (baseline CPU)</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>load <code>.monotonic</code></td><td><code>mov</code></td><td><code>ldr</code></td><td><code>ldr</code></td></tr>
+                <tr><td>load <code>.acquire</code></td><td><code>mov</code></td><td><code>ldapr</code></td><td><code>ldar</code></td></tr>
+                <tr><td>load <code>.seq_cst</code></td><td><code>mov</code></td><td><code>ldar</code></td><td><code>ldar</code></td></tr>
+                <tr><td>store <code>.monotonic</code></td><td><code>mov</code></td><td><code>str</code></td><td><code>str</code></td></tr>
+                <tr><td>store <code>.release</code></td><td><code>mov</code></td><td><code>stlr</code></td><td><code>stlr</code></td></tr>
+                <tr><td>store <code>.seq_cst</code></td><td><strong><code>xchg</code></strong></td><td><code>stlr</code></td><td><code>stlr</code></td></tr>
+                <tr><td><code>fetchAdd</code></td><td><code>lock xadd</code></td><td><code>ldadd</code> / <code>ldaddal</code></td><td><code>ldxr</code>/<code>stxr</code> loop (LL/SC)</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p><code>ldapr</code> (load-acquire, RCpc, from ARMv8.3) is slightly weaker than <code>ldar</code> and is enough for acquire. The baseline <code>aarch64-linux-musl</code> target can't assume ARMv8.3 or LSE atomics, so it uses <code>ldar</code> and LL/SC loops. Pass <code>-Dcpu=apple_m1</code> (or <code>native</code>) to get the newer instructions.</p>
+
+          <h3>Litmus test 1: message passing (arm64 only)</h3>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">text</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">  thread A: data = 1; flag = 1          thread B: r1 = flag; r2 = data
+  forbidden by release/acquire:  r1 == 1 and r2 == 0   ("saw the flag, not the data")</code></pre>
+          </figure>
+
+          <p><code>p4_litmus_mp.zig</code> runs this 500,000 times with all-<code>.monotonic</code> accesses, then with release on the flag store and acquire on the flag load. On an Apple M-series Mac:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">text</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">$ zig run -OReleaseFast p4_litmus_mp.zig
+monotonic:       saw flag but not data in 134 of 500000 runs
+release/acquire: saw flag but not data in 0 of 500000 runs</code></pre>
+          </figure>
+
+          <p>(Three runs gave 134, 29 and 161, and always 0 with release/acquire.) The generated asm for the monotonic thread A is <code>str data; str flag</code>, in program order. <strong>The compiler didn't reorder anything. Your CPU did.</strong> On an x86 machine the first line would say 0, because TSO forbids store→store and load→load reordering. This is exactly the SQE-before-tail bug, caught in the act.</p>
+
+          <h3>Litmus test 2: store buffering (everyone, including x86)</h3>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">text</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">  thread A: x = 1; r1 = y               thread B: y = 1; r2 = x
+  can both r1 and r2 be 0?</code></pre>
+          </figure>
+
+          <p>Intuitively no, since <em>someone</em> stored first. But each core's store can sit in its own store buffer while its load runs ahead, which is exactly the one reordering TSO allows. Release/acquire doesn't forbid it either (a release store followed by an acquire load to a <em>different</em> address can be reordered). Only <code>.seq_cst</code> on all four accesses does:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">text</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">$ zig run -OReleaseFast p4_litmus.zig
+release/acquire: r1 == r2 == 0 in 181059 of 200000 runs
+seq_cst:         r1 == r2 == 0 in 0 of 200000 runs</code></pre>
+          </figure>
+
+          <p>That's the SQPOLL wake-up race from the note above: "I published my tail, now let me check whether the kernel thread is asleep" against "I'm going to sleep, let me check whether there's a new tail". Patterns like that, Dekker-style mutual exclusion, and "I set my flag, then I check yours" are what <code>.seq_cst</code> is for.</p>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p>Your Mac is a better place to <em>learn</em> memory ordering than an x86 box, because it actually reorders. The course's tests run in an aarch64 Linux VM on that same Apple silicon, so a missing <code>.release</code> has a real (if small) chance of biting you. Get the orderings right because you understand the edges, not because the tests pass.</p>
+          </aside>
+        </section>
+
+        <section class="section section--concept" id="what-the-compiler-may-do-even-on-x86">
+          <h2>What the compiler may do (even on x86)</h2>
+          <p>Independent of the hardware, the optimizer assumes single-threaded semantics for non-atomic memory. In practice it may:</p>
+          <ul>
+            <li><strong>Reorder</strong> plain loads and stores to different addresses.</li>
+            <li><strong>Hoist</strong> a plain load out of a loop (<code>while (flag == 0) {}</code> becomes <code>if (flag == 0) while (true) {}</code>).</li>
+            <li><strong>Merge</strong> repeated stores (<code>x = 1; x = 2;</code> becomes <code>x = 2;</code>), or <strong>invent</strong> loads (re-read a variable instead of keeping it in a register).</li>
+            <li>Move plain accesses <em>across</em> atomics, but only in the directions the ordering allows (the one-way barriers above). <code>.monotonic</code> atomics don't restrict the surrounding plain accesses at all.</li>
+          </ul>
+          <p>What it may <strong>not</strong> do: remove or merge atomic operations in ways that change observable behaviour, or move accesses across an acquire or release in the forbidden direction. That's why <code>ring.zig</code> reads <code>sq.tail</code> (your own counter) plainly but must read <code>sq.head</code> (the kernel's) with <code>@atomicLoad</code>.</p>
+        </section>
+
+        <section class="section section--concept" id="cache-lines-and-false-sharing">
+          <h2>Cache lines and false sharing</h2>
+          <p>Cores keep caches coherent at <strong>cache-line</strong> granularity. When two cores write to <em>different</em> variables that share a line, each write invalidates the other core's copy, and the line bounces back and forth. Nothing is logically shared, but you pay as if it were.</p>
+
+          <pre class="diagram">  Shared (a and b 8 bytes apart)              Padded (align(std.atomic.cache_line))
+  ┌──────────── one 128-byte line ───────┐     ┌──── line 0 ────┐ ┌──── line 1 ────┐
+  │ a │ b │                              │     │ a │            │ │ b │            │
+  └───▲───▲──────────────────────────────┘     └───▲────────────┘ └───▲────────────┘
+      │   │   every fetchAdd steals the line       │                  │   each core keeps
+   core 0  core 1                                core 0            core 1   its own line</pre>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">examples/p4_false_sharing.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// examples/p4_false_sharing.zig
+const Shared = struct {
+    a: std.atomic.Value(u64) = .init(0), // a and b sit 8 bytes apart:
+    b: std.atomic.Value(u64) = .init(0), // same cache line
+};
+
+const Padded = struct {
+    a: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
+    b: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
+};</code></pre>
+          </figure>
+
+          <p>Two threads, 20 million <code>fetchAdd</code>s each:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">text</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">$ zig run -OReleaseFast p4_false_sharing.zig
+cache_line = 128 bytes; offset of b: shared 8, padded 128
+same line:      231 ms
+separate lines: 43 ms</code></pre>
+          </figure>
+
+          <p>About <strong>5× slower</strong> for identical work. <code>std.atomic.cache_line</code> is a comptime constant per target. For aarch64 <em>and</em> x86_64 Zig chooses <strong>128</strong>: Apple's big cores use 128-byte lines, and Intel's spatial prefetcher pulls in adjacent pairs of 64-byte lines (see the comments in <code>cacheLineForCpu</code> in <code>std/atomic.zig</code>).</p>
+
+          <p>The kernel does the same for io_uring. Stage 01's output shows <code>sq_off: head=0 tail=64</code> and <code>cq_off: head=128 tail=192</code>: the field you write (SQ tail, CQ head) and the field the kernel writes (SQ head, CQ tail) are on separate 64-byte lines. Your <code>SpscRing</code> does the same with <code>align(std.atomic.cache_line)</code>.</p>
+        </section>
+
+        <section class="section section--task" id="try-it">
+          <h2>Try it</h2>
+
+          <h3>Exercise 1: batch publishing</h3>
+          <p>Stage 03's <code>flushSq</code> publishes <strong>many</strong> SQEs with <strong>one</strong> release store. Add <code>pushMany(r, items) usize</code> to the SPSC ring: write as many items as fit, then publish them all with a single <code>@atomicStore(.release)</code>. Return how many were pushed. Why is one release enough for all of them?</p>
+
+          <div class="hint-stack">
+            <details class="hint" data-tier="3">
+              <summary>Answer</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p4_exercises.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// examples/p4_exercises.zig
+fn pushMany(comptime T: type, comptime cap: u32, r: *SpscRing(T, cap), items: []const T) usize {
+    const mask = cap - 1;
+    const tail = r.tail;
+    const head = @atomicLoad(u32, &amp;r.head, .acquire);
+    const free = cap - (tail -% head);
+    const n: u32 = @intCast(@min(free, items.len));
+    for (items[0..n], 0..) |item, i| {
+        r.slots[(tail +% @as(u32, @intCast(i))) &amp; mask] = item; // plain writes
+    }
+    @atomicStore(u32, &amp;r.tail, tail +% n, .release); // one publish for all n
+    return n;
+}</code></pre>
+                </figure>
+
+                <p>One release is enough because release orders <strong>every</strong> earlier write in program order, not just the most recent one. A consumer that acquires <code>tail + n</code> sees all <code>n</code> slots. The exercise file also runs a threaded test (200,000 items in batches of 16 through a 64-slot ring) to check that order is preserved. This is the same reason <code>getSqe</code> only bumps the local <code>sqe_tail</code> and <code>flushSq</code> does the one shared store: fewer atomic stores, and the kernel sees a whole batch at once.</p>
+              </div>
+            </details>
+          </div>
+
+          <h3>Exercise 2: find the bug</h3>
+          <p>A teammate "optimizes" <code>pop</code>:</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">text</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-text">pub fn pop(self: *Self) ?T {
+    const head = self.head;
+    const tail = @atomicLoad(u32, &amp;self.tail, .acquire);
+    if (tail == head) return null;
+    @atomicStore(u32, &amp;self.head, head +% 1, .release);   // moved up
+    return self.slots[head &amp; mask];
+}</code></pre>
+          </figure>
+
+          <p>All the orderings are still release and acquire. What breaks, and when?</p>
+
+          <div class="hint-stack">
+            <details class="hint" data-tier="3">
+              <summary>Answer</summary>
+              <div class="hint__body">
+                <p>The release on <code>head</code> now comes <strong>before</strong> the slot read, so it no longer orders that read. The producer can acquire the new <code>head</code>, decide the slot is free, and write the <em>next</em> item into it while the consumer is still reading. The consumer then returns an item from one lap later (or a torn mix of the two). It can only happen when the ring is <strong>full</strong> (the producer is exactly <code>capacity</code> ahead), so it passes casual tests and fails under load. That's edge 2 from the diagram. In io_uring terms, it's calling <code>cqAdvance</code> before you've finished copying the CQE out, which is why stage 03's <code>cqeSeen</code> takes the CQE <em>after</em> you've used it, and why stage 06's <code>run</code> copies the CQE before calling <code>cqeSeen</code>.</p>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section section--hints" id="pitfalls">
+          <h2>Pitfalls</h2>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Publishing before writing.</strong> The release store of the tail must come <em>after</em> every SQE field write (and <code>array</code> entry). Writing the SQE after <code>flushSq</code> means the kernel may run a half-written SQE.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Acquire on one side only.</strong> Release without a matching acquire (or the reverse) creates no happens-before edge. Both ends of every edge must be at least release/acquire.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Spinning on a plain variable.</strong> <code>while (ring.cq.tail.* == head) {}</code> may compile into an infinite loop. Use <code>@atomicLoad(.acquire)</code> and <code>std.atomic.spinLoopHint()</code>. Better still, in io_uring don't spin at all: <code>io_uring_enter</code> with <code>GETEVENTS</code> sleeps in the kernel.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Masking the stored counter.</strong> Storing <code>tail &amp; mask</code> instead of <code>tail</code> breaks full/empty detection and disagrees with the kernel, which compares free-running values. Mask only when indexing.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Testing on x86 and calling it correct.</strong> TSO hides missing acquire/release at the hardware level. Run threaded tests on arm64 (your Mac) and in ReleaseFast, where the compiler reorders the most.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>"It's atomic, so the whole operation is atomic."</strong> <code>v.store(v.load(.monotonic) + 1, .monotonic)</code> is two atomics with a race between them. Use <code>fetchAdd</code>, or a cmpxchg loop for anything more complex.</p>
+          </aside>
+        </section>
+
+        <section class="section section--reading" id="further-reading">
+          <h2>Further reading</h2>
+          <ul class="reading-list">
+            <li>Zig Language Reference (0.16.0): <strong>Atomics</strong>, <strong>@atomicLoad</strong>, <strong>@atomicStore</strong>, <strong>@atomicRmw</strong>, <strong>@cmpxchgWeak</strong>, <strong>@cmpxchgStrong</strong>. <a href="https://ziglang.org/documentation/0.16.0/#Atomics" target="_blank" rel="noopener">https://ziglang.org/documentation/0.16.0/#Atomics</a></li>
+            <li>std source (local):
+              <ul>
+                <li><code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/atomic.zig</code>: <code>Value</code>, <code>cache_line</code>, <code>cacheLineForCpu</code> (with the 128-byte rationale), <code>spinLoopHint</code></li>
+                <li><code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/builtin.zig</code>: <code>AtomicOrder</code>, <code>AtomicRmwOp</code></li>
+                <li><code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/os/linux/IoUring.zig</code>: std's own ring (<code>flush_sq</code>, <code>cq_ready</code>, <code>cq_advance</code>). Compare its orderings with yours <em>after</em> stage 03.</li>
+              </ul>
+            </li>
+            <li>Jens Axboe, <em>Efficient IO with io_uring</em> (kernel.dk/io_uring.pdf): the "Memory ordering" section explains the SQ/CQ barriers from the kernel author's side.</li>
+            <li>Kernel source <code>io_uring/io_uring.c</code>: the comment block at the top of the file describes which side uses <code>smp_load_acquire</code>/<code>smp_store_release</code> on which index. <code>man 7 io_uring</code> covers the same contract for application writers.</li>
+            <li>liburing <code>src/include/liburing/barrier.h</code> (<code>io_uring_smp_store_release</code>, <code>io_uring_smp_load_acquire</code>, <code>io_uring_smp_mb</code>) and <code>src/queue.c</code>: the reference user-space implementation.</li>
+            <li>Jeff Preshing, <em>Acquire and Release Semantics</em> and <em>Memory Reordering Caught in the Act</em> (preshing.com, 2012): the store-buffering litmus test above is his experiment, in Zig.</li>
+            <li>Mara Bos, <em>Rust Atomics and Locks</em> (O'Reilly, 2023; free at marabos.nl/atomics): chapters 3 and 7 cover the memory model and the x86 vs arm64 codegen. Rust and Zig both use the C++ memory model (through LLVM), so everything carries over.</li>
+            <li>Paul E. McKenney, <em>Is Parallel Programming Hard, And, If So, What Can You Do About It?</em>: the deep end, including the Linux kernel memory model.</li>
+          </ul>
+        </section>
+
+        <div class="checkpoint-card">
+          <p class="checkpoint-card__label">Finished reading?</p>
+          <div class="checkpoint-card__actions">
+            <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark primer read</button>
+            <small>Marks this primer done on this device.</small>
+          </div>
+        </div>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Primer navigation">
+        <a class="stage-nav__link stage-nav__link--prev" href="p3-pointers-layout.html">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">P3 · Pointers &amp; layout</span>
+        </a>
+        <a class="stage-nav__link stage-nav__link--next" href="p5-comptime.html">
+          <span class="stage-nav__dir">Next →</span>
+          <span class="stage-nav__title">P5 · comptime &amp; generics</span>
+        </a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="../index.html">Course home</a></p>
+  </footer>
+</body>
+</html>

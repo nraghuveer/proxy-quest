@@ -1,0 +1,702 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Stage 06 · Echo on the ring — Proxy Quest</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/lesson.js" defer></script>
+</head>
+<body data-stage="01-xray/06">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="../index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="../index.html#project-01-xray">Project 1 · X-Ray</a></li>
+          <li aria-current="page">Stage 06</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Course stages">
+      <nav aria-label="Project 1 stages">
+        <p class="sidebar__title">Project 1 · X-Ray</p>
+        <ol class="stage-list">
+          <li class="stage-item" data-stage="01-xray/00"><a href="00-zig-catchup.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">00</span><span class="stage-name">Zig 0.16 catch-up</span></a></li>
+          <li class="stage-item" data-stage="01-xray/01"><a href="01-hello-ring-fd.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">01</span><span class="stage-name">Hello, ring fd</span></a></li>
+          <li class="stage-item" data-stage="01-xray/02"><a href="02-mapping-the-rings.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">02</span><span class="stage-name">Mapping the rings</span></a></li>
+          <li class="stage-item" data-stage="01-xray/03"><a href="03-first-light-nop.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">03</span><span class="stage-name">First light: NOP</span></a></li>
+          <li class="stage-item" data-stage="01-xray/04"><a href="04-batching-and-pressure.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">04</span><span class="stage-name">Batching &amp; pressure</span></a></li>
+          <li class="stage-item" data-stage="01-xray/05"><a href="05-real-io-files-nvme.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">05</span><span class="stage-name">Real I/O: files &amp; NVMe</span></a></li>
+          <li class="stage-item is-current" data-stage="01-xray/06"><a href="06-echo-on-the-ring.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">06</span><span class="stage-name">Echo on the ring</span></a></li>
+          <li class="stage-item" data-stage="01-xray/07"><a href="07-first-reverse-proxy.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">07</span><span class="stage-name">The first reverse proxy</span></a></li>
+          <li class="stage-item" data-stage="01-xray/08"><a href="08-xray-vision.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">08</span><span class="stage-name">X-Ray vision</span></a></li>
+        </ol>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">Stage 06</p>
+          <h1>Echo on the ring</h1>
+          <p class="lead">Sockets join the party. You'll build a TCP echo server where every accept, recv, send and close is an SQE, and a 64-bit user_data is the only thing telling you which connection a completion belongs to.</p>
+          <p class="lesson-meta"><span>Project 1 · X-Ray</span><span class="meta-time">~90 min</span></p>
+          <ul class="chips">
+            <li class="chip">ACCEPT / RECV / SEND / CLOSE</li>
+            <li class="chip">state machines in user_data</li>
+            <li class="chip">FAST_POLL (no worker threads)</li>
+            <li class="chip">short sends</li>
+            <li class="chip">MSG_NOSIGNAL</li>
+            <li class="chip">connection lifecycle</li>
+          </ul>
+        </header>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+        <section class="section section--concept" id="concept">
+          <h2>Concept</h2>
+          <p>In stage 05 every READ eventually <em>finished</em>: the data was in the cache or on the disk, and the only question was how long it took. Sockets are different. A RECV on an idle connection might wait for a second, an hour, or forever, because it's waiting for <em>another program</em>. If a server parked a thread on every one of those waits, you'd be back to thread-per-connection.</p>
+          <p>So how does io_uring wait on 10,000 idle sockets without 10,000 threads?</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Zig primer</p>
+            <p><a href="../primers/p8-packed-bits.html">Deep dive: Packed structs &amp; bit tricks, packing state into user_data</a></p>
+            <p><a href="../primers/p7-async-io.html">Deep dive: Async I/O in Zig 0.16, std.Io and its io_uring backend</a></p>
+          </aside>
+
+          <h3>FAST_POLL: waiting without a thread</h3>
+
+          <pre class="diagram"> io_uring_enter(...)   your thread
+   │
+   ▼
+ io_issue_sqe(RECV, IO_URING_F_NONBLOCK)                   io_uring/io_uring.c
+   │
+   ▼
+ io_recv(): sock_recvmsg(..., flags | MSG_DONTWAIT)         io_uring/net.c
+   │
+   ├── data already queued on the socket ─► res = n, CQE posted inline
+   │
+   └── -EAGAIN (nothing yet)
+         │
+         ▼
+       io_arm_poll_handler()                                io_uring/poll.c
+         hook a wait-queue entry onto the socket's wait queue
+         (exactly what epoll does under the hood), then return:
+         nothing is blocked, no thread is used
+                     ⋮      time passes, the peer sends bytes
+                     ▼
+       TCP rx path ─► sk_data_ready ─► wake the socket's wait queue
+         ─► io_poll_wake(): "this request can make progress"
+         ─► queue task_work to the SUBMITTING task (your thread)
+                     ▼
+       next time your thread enters the kernel (e.g. waiting in
+       io_uring_enter for GETEVENTS), the task_work runs: retry the
+       recv, which now succeeds ─► CQE in your CQ ring</pre>
+
+          <p>That's <code>IORING_FEAT_FAST_POLL</code> (kernel 5.7+). ACCEPT, RECV and SEND on sockets all go this way. The kernel turns "would block" into "call me back", and you never pay for a worker thread. You can see it. Here's the echo server from this stage holding two open connections, each with a RECV parked in the kernel:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd">xray echo --listen 127.0.0.1:9000 &amp;</span></span>
+<span class="term-line">echo listening on 127.0.0.1:9000</span>
+<span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd">(printf "ping\n"; sleep 2) | nc 127.0.0.1 9000 &amp;</span></span>
+<span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd">(printf "pong\n"; sleep 2) | nc 127.0.0.1 9000 &amp;</span></span>
+<span class="term-line">ping</span>
+<span class="term-line">pong</span>
+<span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd">P=$(pidof xray); for t in /proc/$P/task/*; do echo "  $(basename $t) $(cat $t/comm)"; done</span></span>
+<span class="term-line">  56 xray</span>
+<span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd">ls -l /proc/$P/fd | awk '{print $9, $10, $11}' | tail -n +2</span></span>
+<span class="term-line">0 -&gt; /dev/null</span>
+<span class="term-line">1 -&gt; pipe:[103544]</span>
+<span class="term-line">2 -&gt; pipe:[103545]</span>
+<span class="term-line">3 -&gt; socket:[99959]</span>
+<span class="term-line">4 -&gt; anon_inode:[io_uring]</span>
+<span class="term-line">5 -&gt; socket:[97003]</span>
+<span class="term-line">6 -&gt; socket:[97005]</span></code></pre>
+          </div>
+
+          <p>One thread. One ring (fd 4), a listener (fd 3), two client sockets (5, 6). (This was captured with output piped, hence the <code>pipe:</code> fds 1 and 2. In an interactive <code>./quest shell</code> they show <code>/dev/pts/0</code>.) Compare that with stage 05, where the same thread listing showed 32 <code>iou-wrk</code> threads for reads on overlayfs. Regular files can't be polled ("is this file readable?" is always "yes"), so a file read that would block needs a thread. Sockets <em>can</em> be polled, so they never do.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p>Our sockets are <em>blocking</em> sockets (no <code>O_NONBLOCK</code>). That doesn't matter: io_uring forces non-blocking for its first attempt (<code>MSG_DONTWAIT</code> for recv/send, <code>O_NONBLOCK</code> for accept), then uses poll to know when to retry. You get async behaviour without touching the socket's flags.</p>
+          </aside>
+
+          <h3>One connection = one tiny state machine</h3>
+          <p>Each connection is a slot in an array, and it has <strong>exactly one operation in flight at any moment</strong>. Hold on to that invariant. It's what makes everything else simple.</p>
+
+          <pre class="diagram">                 ACCEPT CQE (res = new fd)
+                           │  pop a free slot, post RECV
+                           ▼
+              ┌────────── reading ◄──────────────────────────┐
+              │            │                                 │
+   RECV res&lt;=0│            │ RECV res = n &gt; 0                │ SEND completes
+   (EOF, -ECONNRESET,...)  │ len = n, sent = 0               │ sent == len
+              │            ▼ post SEND buf[0..len]           │ bytes_echoed += len
+              │         writing ─────────────────────────────┘ post RECV
+              │          │   ▲
+              │          │   └── SEND short (sent &lt; len): short_sends += 1,
+              │          │       post SEND buf[sent..len]
+              │ SEND res&lt;0 (-EPIPE, -ECONNRESET)
+              ▼          ▼
+               closing        post CLOSE(fd)
+                  │
+                  │ CLOSE CQE
+                  ▼
+                free          slot back on free_slots, active -= 1, closed += 1</pre>
+
+          <p>The ACCEPT itself isn't per connection. It belongs to the server. There's always exactly one ACCEPT armed on the listening socket, and every time it completes, you <strong>re-arm it first</strong>, before you do anything else with the new socket.</p>
+
+          <h3>Packing the state into user_data</h3>
+          <p>When a CQE arrives, all you get is <code>res</code>, <code>flags</code> and the <code>user_data</code> you chose. So <code>user_data</code> has to answer two questions: <em>what was this op?</em> and <em>whose was it?</em></p>
+
+          <pre class="diagram"> user_data: u64
+ 63                    40 39                              8 7          0
+ ┌───────────────────────┬─────────────────────────────────┬────────────┐
+ │       unused (0)      │        conn slot (u32)          │  Op (u8)   │
+ └───────────────────────┴─────────────────────────────────┴────────────┘
+   encode(.send, 7)               == 0x0000_0000_0000_0703
+   encode(.close, 0xFFFF_FFFF)    == 0x0000_00FF_FFFF_FF04
+   encode(.accept, 0)             == 0x0000_0000_0000_0001
+
+ Op: accept = 1, recv = 2, send = 3, close = 4   (0 is never a valid Op, so a
+                                                   zeroed user_data can't pass for one)</pre>
+
+          <p>Why not just store a pointer to the <code>Conn</code> in <code>user_data</code>? You could (and many C programs do), but an index is smaller, can't dangle if <code>conns</code> is reallocated, and leaves the top 24 bits free for a <strong>generation counter</strong> later: see the stretch goal.</p>
+
+          <div class="memory-strip" role="img" aria-label="Eight connection slots; slots 2 to 5 hold connections, head at slot 2, tail at slot 6">
+            <p class="memory-strip__label">conns · max_conns = 8 · slots 2..5 have a connection, the rest are on free_slots</p>
+            <ol class="memory-strip__cells">
+              <li class="cell"><span class="cell__index">0</span><span class="cell__value">-</span></li>
+              <li class="cell"><span class="cell__index">1</span><span class="cell__value">-</span></li>
+              <li class="cell is-used"><span class="cell__index">2</span><span class="cell__value">conn</span><span class="cell__mark cell__mark--head">head</span></li>
+              <li class="cell is-used"><span class="cell__index">3</span><span class="cell__value">conn</span></li>
+              <li class="cell is-used"><span class="cell__index">4</span><span class="cell__value">conn</span></li>
+              <li class="cell is-used"><span class="cell__index">5</span><span class="cell__value">conn</span></li>
+              <li class="cell"><span class="cell__index">6</span><span class="cell__value">-</span><span class="cell__mark">tail</span></li>
+              <li class="cell"><span class="cell__index">7</span><span class="cell__value">-</span></li>
+            </ol>
+            <div class="memory-strip__legend"><span><i class="swatch swatch--used"></i> has a connection</span><span><i class="swatch"></i> on free_slots</span></div>
+          </div>
+
+          <h3>Short sends: the case the tests can't force</h3>
+          <p><code>SEND(buf[0..len])</code> completing with <code>0 &lt; res &lt; len</code> is legal, and your code must handle it: advance <code>sent</code> and SEND the rest. The tests <em>won't</em> make it happen, though, and you should know why. TCP copies your bytes into the socket's <strong>send buffer</strong> (<code>SO_SNDBUF</code>, which starts around 16 KiB and autotunes up to MiBs via <code>net.ipv4.tcp_wmem</code>). The SEND completes as soon as the copy is done. Not when the peer gets the bytes, just when the kernel has taken them. A short send happens when there's less room in that buffer than you asked for. On loopback, with a ≤16 KiB message and a client that reads eagerly, there's always room.</p>
+          <p>On a real network that's not a safe bet:</p>
+          <ul>
+            <li>a slow client (a phone on 3G) stops draining, the send buffer fills, and your next 16 KiB SEND copies 3 KiB and returns <code>res = 3072</code>;</li>
+            <li>a small <code>SO_SNDBUF</code> (people set these for latency) makes it routine;</li>
+            <li>non-blocking sockets (and io_uring's own <code>MSG_DONTWAIT</code> attempts) return whatever fit rather than waiting for the rest;</li>
+            <li>in stage 07 you'll forward 16 KiB chunks between two sockets at different speeds, which is exactly where this shows up.</li>
+          </ul>
+          <p>The 256 KiB test still runs the <code>sent &lt; len</code> code <em>path</em> if your RECVs and SENDs interleave oddly. It just can't guarantee it. Write it as if it happens every time.</p>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>SIGPIPE kills the whole process.</strong> If the peer has gone away (it closed, and its kernel answered your earlier data with a RST), a send to that socket fails with <code>EPIPE</code>, <em>and</em> the kernel sends the sending thread <code>SIGPIPE</code> (<code>sk_stream_error()</code> in <code>net/core/stream.c</code>). The default action for SIGPIPE is to terminate the process. One rude client takes down every other connection. Pass <code>MSG.NOSIGNAL</code> in the SEND's <code>rw_flags</code>, and you just get <code>res = -EPIPE</code> in the CQE, which your state machine turns into CLOSE. (Zig 0.16's start code doesn't ignore SIGPIPE for you: grep <code>start.zig</code>.)</p>
+          </aside>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><strong>Why the tests check NOSIGNAL through an observer.</strong> Triggering a real SIGPIPE needs a race: the client must reset <em>between</em> your RECV completing and your SEND running. A test that relies on winning that race is flaky. So every server test installs a <code>SendChecker</code> as <code>ring.observer</code>. Your <code>flushSq</code> calls <code>observer.on_submit</code> for every SQE it publishes (you built that hook in stage 03!), and the checker counts SEND SQEs without <code>MSG.NOSIGNAL</code>. That's deterministic: one missing flag fails the test every time, race or no race. (And as a safety net, the test runner installs a SIGPIPE handler that prints a friendly message instead of dying silently.) It's also a preview of stage 08: everything that goes through your ring can be watched.</p>
+          </aside>
+
+          <h3>CLOSE through the ring, and the file reference</h3>
+          <p>Why CLOSE via an SQE rather than just calling <code>close(fd)</code>? Partly for uniformity: every lifecycle step is a completion, so the "slot is free" moment is a CQE like any other. But there's a sharper reason. When io_uring issues a request, it <strong>takes its own reference to the file</strong>. If you <code>close(fd)</code> while a RECV is still parked on that socket, the fd number is gone, but the socket isn't, and the RECV is <em>not</em> cancelled. It stays parked until data or an error arrives, and its CQE will carry your old <code>user_data</code>. If you'd already handed that slot to a new connection... chaos.</p>
+          <p>Our invariant (one op in flight per connection) sidesteps all of that: we only CLOSE after the previous op completed, so nothing else references the socket. In stage 07 you'll have two ops in flight per session and need <code>shutdown()</code> to wake them up first.</p>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Copy the CQE before <code>cqeSeen</code>.</strong> <code>cqeSeen</code> advances the CQ head, which tells the kernel "that slot is free". <code>handle</code> posts new SQEs, and <code>getSqeAuto</code> may <em>submit</em> them when the SQ is full, at which point the kernel can complete something and write a new CQE into the very slot you were still reading. So: <code>const cqe = cqe_ptr.*; ring.cqeSeen(cqe_ptr); try self.handle(cqe);</code>. That's also why <code>handle</code> takes a <code>Cqe</code>, not a <code>*Cqe</code>.</p>
+          </aside>
+        </section>
+
+        <section class="section section--goal" id="goal">
+          <h2>Goal</h2>
+          <p class="lead">A TCP echo server that runs entirely on your ring. One thread, one ring, many connections. Every byte you receive goes back to the sender, every connection is closed through the ring, and slots get reused. By the end, <code>./quest run -- echo --listen :9000</code> works with <code>nc</code>.</p>
+        </section>
+
+        <section class="section section--task" id="your-task">
+          <h2>Your task</h2>
+          <ol class="task-list">
+            <li>
+              <p><strong><code>ops.prepAccept</code></strong> in <code>src/ops.zig</code></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/ops.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/ops.zig
+pub fn prepAccept(sqe: *Sqe, listen_fd: linux.fd_t, addr: ?*linux.sockaddr, addrlen: ?*linux.socklen_t, flags: u32, user_data: u64) void</code></pre>
+              </figure>
+              <p>Zero the SQE. <code>opcode = .ACCEPT</code>, <code>fd = listen_fd</code>, <code>addr</code> = the sockaddr pointer (or 0), <code>off</code> = <strong>the address of</strong> the <code>socklen_t</code> (or 0), <code>rw_flags = flags</code> (accept4 flags like <code>SOCK.CLOEXEC</code>), <code>len = 0</code>. <em>Tests:</em> <code>off == @intFromPtr(&amp;alen)</code>, and nulls give <code>addr == 0</code>, <code>off == 0</code>.</p>
+            </li>
+            <li>
+              <p><strong><code>ops.prepRecv</code></strong>, <strong><code>ops.prepSend</code></strong> in <code>src/ops.zig</code></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/ops.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/ops.zig
+pub fn prepRecv(sqe: *Sqe, fd: linux.fd_t, buf: []u8, flags: u32, user_data: u64) void
+pub fn prepSend(sqe: *Sqe, fd: linux.fd_t, buf: []const u8, flags: u32, user_data: u64) void</code></pre>
+              </figure>
+              <p><code>addr = buf.ptr</code>, <code>len = buf.len</code>, <code>off = 0</code>, <code>rw_flags</code> = MSG flags. <em>Tests:</em> SEND with <code>MSG.NOSIGNAL</code> has <code>rw_flags == MSG.NOSIGNAL</code>.</p>
+            </li>
+            <li>
+              <p><strong><code>ops.prepClose</code></strong> in <code>src/ops.zig</code></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/ops.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/ops.zig
+pub fn prepClose(sqe: *Sqe, fd: linux.fd_t, user_data: u64) void</code></pre>
+              </figure>
+              <p><code>opcode = .CLOSE</code>, <code>fd</code>, <code>user_data</code>. Everything else is 0.</p>
+            </li>
+            <li>
+              <p><strong><code>echo.encode</code></strong> / <strong><code>echo.decode</code></strong> in <code>src/echo.zig</code></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/echo.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/echo.zig
+pub fn encode(op: Op, conn: u32) u64        // (conn &lt;&lt; 8) | op
+pub fn decode(user_data: u64) Decoded       // Decoded = struct { op: Op, conn: u32 }</code></pre>
+              </figure>
+              <p><em>Tests:</em> <code>encode(.send, 7) == 0x0703</code>, <code>encode(.accept, 0) == 1</code>, <code>encode(.close, 0xFFFF_FFFF) == 0xFF_FFFF_FF04</code>, <code>decode(0x0702)</code> gives <code>.recv</code> / 7, round trip of <code>(.close, 123456)</code>.</p>
+            </li>
+            <li>
+              <p><strong><code>EchoServer.init</code></strong> / <strong><code>EchoServer.deinit</code></strong> in <code>src/echo.zig</code></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/echo.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/echo.zig
+pub fn init(gpa: Allocator, ring: *Ring, listen_fd: sys.fd_t, opts: Options) Error!EchoServer
+pub fn deinit(self: *EchoServer) void</code></pre>
+              </figure>
+              <p><code>init</code>: allocate <code>conns</code> (<code>max_conns</code>), one <code>bufs</code> block of <code>max_conns * buf_size</code> bytes sliced into each <code>Conn.buf</code>, and <code>free_slots</code> holding every index. Submits nothing. <code>deinit</code>: synchronously close any fd still open in a non-free slot, then free everything. <em>Tests:</em> <code>std.testing.allocator</code> reports any leak, including after a failed test.</p>
+            </li>
+            <li>
+              <p><strong><code>EchoServer.run</code></strong> in <code>src/echo.zig</code></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/echo.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/echo.zig
+pub fn run(self: *EchoServer, limits: RunLimits) Error!void</code></pre>
+              </figure>
+              <p>Arm one ACCEPT (<code>user_data = encode(.accept, 0)</code>, flags <code>SOCK.CLOEXEC</code>). Then loop <code>submitAndWait(1)</code>, draining every ready CQE (copy, <code>cqeSeen</code>, <code>handle</code>), until <code>closed == limits.max_connections</code> (<code>null</code> = forever).</p>
+            </li>
+            <li>
+              <p><strong><code>EchoServer.handle</code></strong> in <code>src/echo.zig</code></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/echo.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/echo.zig
+pub fn handle(self: *EchoServer, cqe: Cqe) Error!void</code></pre>
+              </figure>
+              <p>The state machine from the Concept section:</p>
+              <ul>
+                <li><strong>accept:</strong> re-arm ACCEPT <em>first</em>. <code>res &lt; 0</code>: ignore <code>ECONNABORTED</code>, <code>EINTR</code>, <code>EAGAIN</code>, <code>ENFILE</code>, <code>EMFILE</code>. Any other error is <code>error.AcceptFailed</code>. Otherwise pop a free slot. If there's none, close the fd synchronously and <code>rejected += 1</code>. Then <code>accepted += 1</code>, <code>active += 1</code>, post a RECV.</li>
+                <li><strong>recv:</strong> <code>res &lt;= 0</code> → CLOSE. Else <code>len = res</code>, <code>sent = 0</code>, SEND <code>buf[0..len]</code>.</li>
+                <li><strong>send:</strong> <code>res &lt; 0</code> → CLOSE. <code>sent += res</code>. If <code>sent &lt; len</code>: <code>short_sends += 1</code> and SEND <code>buf[sent..len]</code>. Else <code>bytes_echoed += len</code> and RECV again.</li>
+                <li><strong>close:</strong> slot back on <code>free_slots</code>, <code>state = .free</code>, <code>active -= 1</code>, <code>closed += 1</code>.</li>
+                <li>every SEND carries <code>MSG.NOSIGNAL</code>. Get SQEs with <code>ring.getSqeAuto()</code>.</li>
+              </ul>
+              <p>Edge cases the tests check:</p>
+              <ul>
+                <li><code>"hello, ring!"</code> gives accepted 1, closed 1, active 0, <code>bytes_echoed == 12</code>;</li>
+                <li>200 messages of 1..97 bytes on one connection;</li>
+                <li>8 concurrent clients × 50 messages (that needs ACCEPT re-armed);</li>
+                <li>256 KiB through 4 KiB buffers, byte-exact, <code>bytes_echoed == 262144</code>;</li>
+                <li>a client that connects and closes silently (RECV <code>res = 0</code>), and one that resets (RECV <code>res = -ECONNRESET</code>): both get CLOSEd;</li>
+                <li><code>max_conns = 2</code> with 6 sequential clients: 6 accepted, 0 rejected, 2 free slots at the end;</li>
+                <li>every SEND SQE has <code>MSG.NOSIGNAL</code> (the observer).</li>
+              </ul>
+            </li>
+          </ol>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>ACCEPT <code>off</code> is a pointer, CONNECT's is a value.</strong> Both ops put an address length in <code>sqe.off</code> (the kernel calls it <code>addr2</code>), but ACCEPT needs a <em>pointer</em> to a <code>socklen_t</code> that the kernel writes back into (like <code>accept4(2)</code>'s <code>addrlen</code> in/out argument), while CONNECT (stage 07) takes the length itself. Mix them up, and ACCEPT dereferences "address 16" and completes with <code>-EFAULT</code>. The field test catches it first.</p>
+          </aside>
+        </section>
+
+        <section class="section section--hints" id="hints">
+          <h2>Hints</h2>
+
+          <h3><code>encode</code> / <code>decode</code></h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: encode / decode</summary>
+              <div class="hint__body">
+                <p>Shift <code>conn</code> left by 8 and OR in the op. Watch the types: <code>conn</code> is a <code>u32</code>, and <code>conn &lt;&lt; 8</code> in <code>u32</code> throws away its top 8 bits. That's what <code>encode(.close, 0xFFFF_FFFF)</code> tests.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: encode / decode</summary>
+              <div class="hint__body">
+                <p><code>encode</code>: <code>(@as(u64, conn) &lt;&lt; 8) | @intFromEnum(op)</code>. <code>decode</code>: the low byte is <code>@as(u8, @truncate(user_data))</code>, turned back into an <code>Op</code> with <code>@enumFromInt</code>. <code>Op</code> is non-exhaustive (<code>_</code>), so any byte is a valid <code>Op</code>, and unknown ones fall into <code>_</code> in a switch. The connection is <code>@truncate(user_data &gt;&gt; 8)</code> into a <code>u32</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: encode / decode</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/echo.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/echo.zig
+pub fn encode(op: Op, conn: u32) u64 {
+    return (@as(u64, conn) &lt;&lt; 8) | @intFromEnum(op);
+}
+
+pub fn decode(user_data: u64) Decoded {
+    return .{
+        .op = @enumFromInt(@as(u8, @truncate(user_data))),
+        .conn = // the next 32 bits
+    };
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3><code>prepAccept</code> / <code>prepRecv</code> / <code>prepSend</code> / <code>prepClose</code></h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: prepAccept / prepRecv / prepSend / prepClose</summary>
+              <div class="hint__body">
+                <p>Reuse the <code>reset</code> helper from stage 05. Look at the cheat-sheet at the top of <code>src/ops.zig</code>: the only twist is ACCEPT's <code>off</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: prepAccept / prepRecv / prepSend / prepClose</summary>
+              <div class="hint__body">
+                <p><code>@intFromPtr</code> works on optional pointers too, and <code>null</code> becomes 0. So <code>sqe.addr = @intFromPtr(addr); sqe.off = @intFromPtr(addrlen);</code> covers both the null and non-null cases of ACCEPT. RECV and SEND are READ and WRITE without an offset, with the flags in <code>rw_flags</code>. CLOSE is just <code>reset</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: prepAccept / prepRecv / prepSend / prepClose</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/ops.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/ops.zig
+pub fn prepAccept(sqe: *Sqe, listen_fd: linux.fd_t, addr: ?*linux.sockaddr, addrlen: ?*linux.socklen_t, flags: u32, user_data: u64) void {
+    reset(sqe, .ACCEPT, listen_fd, user_data);
+    sqe.addr = @intFromPtr(addr);
+    sqe.off = @intFromPtr(addrlen); // a POINTER, the kernel writes the length back
+    sqe.rw_flags = flags;
+}
+
+pub fn prepSend(sqe: *Sqe, fd: linux.fd_t, buf: []const u8, flags: u32, user_data: u64) void {
+    reset(sqe, .SEND, fd, user_data);
+    // addr, len, rw_flags
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3><code>init</code> / <code>deinit</code></h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: init / deinit</summary>
+              <div class="hint__body">
+                <p>Three allocations, each paired with an <code>errdefer</code> free, so a failure halfway through doesn't leak. <code>free_slots</code> is an <em>unmanaged</em> <code>std.ArrayList(u32)</code>: it starts as <code>.empty</code>, and every method that can allocate takes <code>gpa</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: init / deinit</summary>
+              <div class="hint__body">
+                <ul>
+                  <li><code>conns = try gpa.alloc(Conn, opts.max_conns)</code>, then <code>errdefer gpa.free(conns)</code>.</li>
+                  <li><code>bufs = try gpa.alloc(u8, @as(usize, opts.max_conns) * opts.buf_size)</code>, then <code>errdefer</code>.</li>
+                  <li><code>free_slots</code>: start from <code>.empty</code>, <code>try free_slots.ensureTotalCapacity(gpa, max_conns)</code>, then <code>errdefer free_slots.deinit(gpa)</code>.</li>
+                  <li>Initialise every <code>conns[i]</code> to <code>.{ .buf = bufs[i * buf_size ..][0..buf_size] }</code> (the other fields have defaults).</li>
+                  <li>Push the indices with <code>appendAssumeCapacity</code>. If you push them from high to low, <code>pop()</code> hands out slot 0 first, which makes logs easier to read. Because capacity is reserved up front, the <code>close</code> handler can push a slot back with <code>appendAssumeCapacity</code> and never fail.</li>
+                </ul>
+                <p><code>deinit</code>: loop over <code>conns</code>, <code>sys.close(c.fd)</code> where <code>c.state != .free and c.fd &gt;= 0</code>, then <code>free_slots.deinit(gpa)</code>, <code>gpa.free(bufs)</code>, <code>gpa.free(conns)</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: init / deinit</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/echo.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/echo.zig
+    pub fn init(gpa: Allocator, ring: *Ring, listen_fd: sys.fd_t, opts: Options) Error!EchoServer {
+        const conns = try gpa.alloc(Conn, opts.max_conns);
+        errdefer gpa.free(conns);
+        const bufs = try gpa.alloc(u8, @as(usize, opts.max_conns) * opts.buf_size);
+        errdefer gpa.free(bufs);
+        var free_slots: std.ArrayList(u32) = .empty;
+        errdefer free_slots.deinit(gpa);
+        try free_slots.ensureTotalCapacity(gpa, opts.max_conns);
+        for (conns, 0..) |*c, i| c.* = .{ .buf = bufs[i * opts.buf_size ..][0..opts.buf_size] };
+        // push max_conns-1 ... 0 with appendAssumeCapacity
+        return .{ .gpa = gpa, .ring = ring, .listen_fd = listen_fd, .conns = conns, .bufs = bufs, .free_slots = free_slots };
+    }</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3><code>run</code></h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: run</summary>
+              <div class="hint__body">
+                <p><code>run</code> is short: arm, then "wait for at least one, drain them all" in a loop. It's the same shape as <code>readBlocks</code> minus the refill step, because refilling happens inside <code>handle</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: run</summary>
+              <div class="hint__body">
+                <p>Write four small private helpers now, because <code>handle</code> needs them too: <code>armAccept</code>, <code>startRecv(slot)</code>, <code>startSend(slot)</code>, <code>startClose(slot)</code>. Each one sets <code>conn.state</code>, takes an SQE with <code>getSqeAuto</code>, and preps it with the right <code>encode(...)</code>. Then <code>run</code> is: <code>try self.armAccept();</code> and <code>while (limits.max_connections == null or self.closed &lt; limits.max_connections.?)</code> { <code>submitAndWait(1)</code>; <code>while (peekCqe()) |p|</code> { copy, <code>cqeSeen</code>, <code>handle</code> } }.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: run</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/echo.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/echo.zig
+    pub fn run(self: *EchoServer, limits: RunLimits) Error!void {
+        try self.armAccept();
+        while (limits.max_connections == null or self.closed &lt; limits.max_connections.?) {
+            _ = try self.ring.submitAndWait(1);
+            while (self.ring.peekCqe()) |cqe_ptr| {
+                const cqe = cqe_ptr.*; // copy BEFORE releasing the slot
+                self.ring.cqeSeen(cqe_ptr);
+                try self.handle(cqe);
+            }
+        }
+    }
+
+    fn startSend(self: *EchoServer, slot: u32) Error!void {
+        const c = &amp;self.conns[slot];
+        c.state = .writing;
+        const sqe = try self.ring.getSqeAuto();
+        ops.prepSend(sqe, c.fd, c.buf[c.sent..c.len], linux.MSG.NOSIGNAL, encode(.send, slot));
+    }</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3><code>handle</code></h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: handle</summary>
+              <div class="hint__body">
+                <p><code>switch (decode(cqe.user_data).op)</code> with one arm per <code>Op</code>, plus <code>_ =&gt; {}</code> for anything unknown. Inside each arm, <code>cqe.res</code> is an <code>i32</code> you read directly: negative is <code>-errno</code>, non-negative is the result (a new fd for ACCEPT, a byte count for RECV and SEND).</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: handle</summary>
+              <div class="hint__body">
+                <ul>
+                  <li><strong>accept:</strong> <code>try self.armAccept()</code> before anything else. For <code>res &lt; 0</code>, turn it into <code>linux.E</code> with <code>@enumFromInt(-cqe.res)</code> and switch: <code>.CONNABORTED, .INTR, .AGAIN, .NFILE, .MFILE =&gt; return</code>, else <code>error.AcceptFailed</code>. On success, <code>const fd: sys.fd_t = cqe.res;</code>, and <code>self.free_slots.pop() orelse { sys.close(fd); self.rejected += 1; return; }</code>. Fill in the conn (<code>fd</code>, <code>len = 0</code>, <code>sent = 0</code>), bump the counters, <code>startRecv</code>.</li>
+                  <li><strong>recv:</strong> <code>if (cqe.res &lt;= 0) return self.startClose(d.conn);</code> covers EOF and every error (ECONNRESET included). Don't special-case errors.</li>
+                  <li><strong>send:</strong> <code>res &lt; 0</code> → close. Otherwise <code>c.sent += @intCast(cqe.res)</code>, then either SEND the rest or count the echo and RECV again.</li>
+                  <li><strong>close:</strong> ignore <code>res</code> (there's nothing useful to do if close fails). Reset the conn and <code>appendAssumeCapacity(d.conn)</code>.</li>
+                </ul>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: handle</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/echo.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/echo.zig
+    pub fn handle(self: *EchoServer, cqe: Cqe) Error!void {
+        const d = decode(cqe.user_data);
+        switch (d.op) {
+            .accept =&gt; {
+                try self.armAccept();
+                if (cqe.res &lt; 0) {
+                    const e: linux.E = @enumFromInt(-cqe.res);
+                    switch (e) {
+                        .CONNABORTED, .INTR, .AGAIN, .NFILE, .MFILE =&gt; return,
+                        else =&gt; return error.AcceptFailed,
+                    }
+                }
+                const fd: sys.fd_t = cqe.res;
+                const slot = self.free_slots.pop() orelse {
+                    // no room: close synchronously, count it, return
+                };
+                // fill conns[slot], accepted += 1, active += 1, startRecv(slot)
+            },
+            .recv =&gt; {
+                if (cqe.res &lt;= 0) return self.startClose(d.conn);
+                // len = res, sent = 0, startSend
+            },
+            .send =&gt; {
+                if (cqe.res &lt; 0) return self.startClose(d.conn);
+                // sent += res; short? -&gt; short_sends += 1, startSend; else bytes_echoed += len, startRecv
+            },
+            .close =&gt; {
+                // state = .free, fd = -1, free_slots.appendAssumeCapacity(d.conn), active -= 1, closed += 1
+            },
+            _ =&gt; {},
+        }
+    }</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p><code>ENFILE</code>/<code>EMFILE</code> ("out of file descriptors") are on the ignore list so one bad moment doesn't kill the server. But since you re-arm immediately, a server that's truly out of fds will spin: ACCEPT fails at once, you re-arm, it fails again. Production servers back off (a TIMEOUT SQE, stage 08) or keep a spare fd to close-and-accept-and-close. Good enough for now. Just know the loop is there.</p>
+          </aside>
+        </section>
+
+        <section class="section section--checkpoint" id="checkpoint">
+          <h2>Checkpoint</h2>
+
+          <p><strong>Before you start:</strong></p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line">── stage 06 — Echo on the ring ──</span>
+<span class="term-line term-fail">  ✗ user_data encoding</span>
+<span class="term-line term-dim">      TODO(stage 06): echo.encode: (conn &lt;&lt; 8) | op</span>
+<span class="term-line term-dim">      This function is still a stub. Implement it (see the lesson and STAGES.md), then re-run.</span></code></pre>
+          </div>
+
+          <p>Forget <code>MSG.NOSIGNAL</code> and the observer catches it in every server test:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line term-fail">  ✗ echo one message</span>
+<span class="term-line term-dim">      1 of 1 SEND SQEs were published without MSG.NOSIGNAL in rw_flags. Writing to a socket whose peer is gone then raises SIGPIPE, which kills the whole process</span>
+<span class="term-line term-fail">  ✗ echo 200 messages on one connection</span>
+<span class="term-line term-dim">      200 of 200 SEND SQEs were published without MSG.NOSIGNAL in rw_flags. Writing to a socket whose peer is gone then raises SIGPIPE, which kills the whole process</span></code></pre>
+          </div>
+
+          <p>Forget to re-arm ACCEPT, and the single-client tests still pass. Then the 8-client test hangs until the watchdog fires:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line term-pass">  ✓ echo one message</span>
+<span class="term-line term-pass">  ✓ echo 200 messages on one connection</span>
+<span class="term-line term-fail">  ✗ 8 concurrent clients</span>
+<span class="term-line term-dim">      client: waiting for the echo of message 0 (100 bytes) failed: Timeout</span>
+<span class="term-line term-dim">      ...</span>
+<span class="term-line term-dim">      TIMEOUT: still running after 15s.</span>
+<span class="term-line term-dim">      8 concurrent clients hung: keep exactly one ACCEPT armed (re-arm it on every ACCEPT completion)</span></code></pre>
+          </div>
+
+          <div class="checkpoint-card">
+            <p class="checkpoint-card__label">Run the checkpoint</p>
+            <div class="checkpoint-card__command"><span class="term-prompt">$</span>./quest test 06</div>
+            <div class="checkpoint-card__passing">
+              <p>Passing looks like:</p>
+              <div class="terminal" role="region" aria-label="Example terminal output">
+                <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+                <pre><code><span class="term-line">Proxy Quest · 01-xray · stages 00..06 · docker (aarch64-linux-musl)</span>
+
+<span class="term-line">building test binaries...</span>
+<span class="term-line">  ...</span>
+
+<span class="term-line">── stage 06 — Echo on the ring ──</span>
+<span class="term-line term-pass">  ✓ user_data encoding</span>
+<span class="term-line term-pass">  ✓ prepAccept / prepRecv / prepSend / prepClose fields</span>
+<span class="term-line term-pass">  ✓ echo one message</span>
+<span class="term-line term-pass">  ✓ echo 200 messages on one connection</span>
+<span class="term-line term-pass">  ✓ 8 concurrent clients</span>
+<span class="term-line term-pass">  ✓ 256 KiB payload survives short reads and writes</span>
+<span class="term-line term-pass">  ✓ clients that leave without a word, or with a reset</span>
+<span class="term-line term-pass">  ✓ connection slots are reused</span>
+
+<span class="term-line term-dim">  8 passed, 0 skipped, 0 failed</span>
+
+<span class="term-line">Summary</span>
+<span class="term-line term-pass">  ✓ stage 00 — Zig 0.16 catch-up</span>
+<span class="term-line term-pass">  ✓ stage 01 — Hello, ring fd</span>
+<span class="term-line term-pass">  ✓ stage 02 — Mapping the rings</span>
+<span class="term-line term-pass">  ✓ stage 03 — First light: NOP</span>
+<span class="term-line term-pass">  ✓ stage 04 — Batching &amp; pressure</span>
+<span class="term-line term-pass">  ✓ stage 05 — Real I/O: files &amp; NVMe</span>
+<span class="term-line term-pass">  ✓ stage 06 — Echo on the ring</span>
+
+<span class="term-line">All stages up to 06 pass. Next: ./quest test 07</span></code></pre>
+              </div>
+            </div>
+            <div class="checkpoint-card__actions">
+              <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark stage complete</button>
+              <small>Marks this stage done on this device.</small>
+            </div>
+          </div>
+
+          <p>Now talk to it. In one terminal:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest run -- echo --listen :9000</span></span>
+<span class="term-line">echo listening on 0.0.0.0:9000</span></code></pre>
+          </div>
+
+          <p>In another (<code>./quest run</code> publishes the <code>--listen</code> port to your Mac):</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">(printf 'hello, ring!\n'; sleep 0.5) | nc 127.0.0.1 9000</span></span>
+<span class="term-line">hello, ring!</span></code></pre>
+          </div>
+
+          <p>Or type interactively with <code>nc localhost 9000</code>: every line comes straight back. We also pushed 1 MiB of random bytes through it from the Mac with a small Python client (send on one thread, receive on another): <code>1048576 True 5.5 ms</code>, every byte intact, through Docker's port forwarder.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p>On macOS, <code>printf ... | nc -w 1 host port</code> can hang up before the echo arrives, so you see nothing. Keep stdin open a moment (<code>sleep</code>) or use <code>nc</code> interactively. Inside <code>./quest shell</code>, busybox <code>nc</code> behaves the same way.</p>
+          </aside>
+        </section>
+
+        <section class="section section--stretch" id="stretch-goal">
+          <h2>Stretch goal</h2>
+          <ol>
+            <li><strong>Generations in user_data.</strong> Add a <code>gen: u24</code> to <code>Conn</code>, bump it on every CLOSE, and put it in bits 40..63. In <code>handle</code>, drop any CQE whose generation doesn't match the slot's. It's not needed while you keep one op per connection, but it's the standard defence against stale completions in stage 07 and beyond.</li>
+            <li><strong>Force a short send.</strong> Set <code>SO_SNDBUF</code> to 4096 on each accepted socket (a plain <code>setsockopt</code> is fine), raise <code>buf_size</code> to 64 KiB, and have a client that sends 1 MiB but reads slowly. Print <code>short_sends</code> at the end. Does it move?</li>
+            <li><strong>Multishot ACCEPT.</strong> <code>IORING_ACCEPT_MULTISHOT</code> (kernel 5.19+, in <code>sqe.ioprio</code>) arms one ACCEPT that posts a CQE per connection while <code>IORING_CQE_F_MORE</code> is set in <code>cqe.flags</code>. Re-arm only when <code>F_MORE</code> disappears. Count your SQEs before and after.</li>
+            <li><strong>Skip the doomed first try.</strong> For a RECV you <em>know</em> will find no data, <code>IORING_RECVSEND_POLL_FIRST</code> (in <code>sqe.ioprio</code>) skips the non-blocking attempt and goes straight to arming poll. Measure with many idle connections.</li>
+          </ol>
+        </section>
+
+        <section class="section section--reading" id="further-reading">
+          <h2>Further reading</h2>
+          <ul class="reading-list">
+            <li><strong>Man pages:</strong> <code>io_uring_enter(2)</code> (<code>IORING_OP_ACCEPT</code>, <code>_RECV</code>, <code>_SEND</code>, <code>_CLOSE</code>; the <code>IORING_FEAT_FAST_POLL</code> note is in <code>io_uring_setup(2)</code>), <code>io_uring_prep_accept(3)</code>, <code>io_uring_prep_recv(3)</code>, <code>io_uring_prep_send(3)</code>, <code>io_uring_prep_close(3)</code>, <code>accept4(2)</code>, <code>send(2)</code> (<code>MSG_NOSIGNAL</code>, <code>EPIPE</code>), <code>recv(2)</code>, <code>socket(7)</code> (<code>SO_SNDBUF</code>), <code>tcp(7)</code> (<code>tcp_wmem</code>), <code>signal(7)</code> (default action of SIGPIPE).</li>
+            <li><strong>io_uring, sockets:</strong> <code>io_uring/net.c</code> (<code>io_accept</code>, <code>io_recv</code>, <code>io_send</code>: look for <code>MSG_DONTWAIT</code> and <code>O_NONBLOCK</code> under <code>IO_URING_F_NONBLOCK</code>); <code>io_uring/poll.c</code> (<code>io_arm_poll_handler</code>, <code>io_poll_wake</code>: FAST_POLL); <code>io_uring/openclose.c</code> (<code>io_close</code>).</li>
+            <li><strong>Networking:</strong> <code>net/core/stream.c</code> (<code>sk_stream_error</code>, where SIGPIPE is sent); <code>net/ipv4/tcp.c</code> (<code>tcp_sendmsg_locked</code>, where short sends come from).</li>
+            <li><strong>Background:</strong> Jens Axboe, <em>Efficient IO with io_uring</em> (<a href="https://kernel.dk/io_uring.pdf" target="_blank" rel="noopener">kernel.dk/io_uring.pdf</a>); the liburing wiki, "io_uring and networking in 2023" (<a href="https://github.com/axboe/liburing/wiki" target="_blank" rel="noopener">github.com/axboe/liburing/wiki</a>), on multishot and the networking roadmap.</li>
+          </ul>
+        </section>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Stage navigation">
+        <a class="stage-nav__link stage-nav__link--prev" href="05-real-io-files-nvme.html">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">Stage 05 · Real I/O: files &amp; NVMe</span>
+        </a>
+        <a class="stage-nav__link stage-nav__link--next" href="07-first-reverse-proxy.html">
+          <span class="stage-nav__dir">Next →</span>
+          <span class="stage-nav__title">Stage 07 · The first reverse proxy</span>
+        </a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="../index.html">Course home</a></p>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,750 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Stage 02 · Mapping the rings — Proxy Quest</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/lesson.js" defer></script>
+</head>
+<body data-stage="01-xray/02">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="../index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="../index.html#project-01-xray">Project 1 · X-Ray</a></li>
+          <li aria-current="page">Stage 02</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Course stages">
+      <nav aria-label="Project 1 stages">
+        <p class="sidebar__title">Project 1 · X-Ray</p>
+        <ol class="stage-list">
+          <li class="stage-item" data-stage="01-xray/00"><a href="00-zig-catchup.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">00</span><span class="stage-name">Zig 0.16 catch-up</span></a></li>
+          <li class="stage-item" data-stage="01-xray/01"><a href="01-hello-ring-fd.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">01</span><span class="stage-name">Hello, ring fd</span></a></li>
+          <li class="stage-item is-current" data-stage="01-xray/02"><a href="02-mapping-the-rings.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">02</span><span class="stage-name">Mapping the rings</span></a></li>
+          <li class="stage-item" data-stage="01-xray/03"><a href="03-first-light-nop.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">03</span><span class="stage-name">First light: NOP</span></a></li>
+          <li class="stage-item" data-stage="01-xray/04"><a href="04-batching-and-pressure.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">04</span><span class="stage-name">Batching &amp; pressure</span></a></li>
+          <li class="stage-item" data-stage="01-xray/05"><a href="05-real-io-files-nvme.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">05</span><span class="stage-name">Real I/O: files &amp; NVMe</span></a></li>
+          <li class="stage-item" data-stage="01-xray/06"><a href="06-echo-on-the-ring.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">06</span><span class="stage-name">Echo on the ring</span></a></li>
+          <li class="stage-item" data-stage="01-xray/07"><a href="07-first-reverse-proxy.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">07</span><span class="stage-name">The first reverse proxy</span></a></li>
+          <li class="stage-item" data-stage="01-xray/08"><a href="08-xray-vision.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">08</span><span class="stage-name">X-Ray vision</span></a></li>
+        </ol>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">Stage 02</p>
+          <h1>Mapping the rings</h1>
+          <p class="lead">In Stage 01 the kernel built a ring and gave you an fd plus a treasure map (<code>sq_off</code>, <code>cq_off</code>). Now you follow the map. You'll <code>mmap</code> the kernel's ring memory into your address space, turn a dozen byte offsets into typed Zig pointers, and end up with a <code>Ring</code> whose <code>head</code> and <code>tail</code> pointers point at <strong>the same physical memory the kernel reads and writes</strong>.</p>
+          <p class="lesson-meta"><span>Project 1 · X-Ray</span><span class="meta-time">~60–75 min</span></p>
+          <ul class="chips">
+            <li class="chip">mmap(MAP_SHARED) of a ring fd</li>
+            <li class="chip">sq_off / cq_off offsets</li>
+            <li class="chip">IORING_FEAT_SINGLE_MMAP</li>
+            <li class="chip">the SQ indirection array</li>
+            <li class="chip">shared head / tail</li>
+            <li class="chip">errdefer + munmap cleanup</li>
+          </ul>
+        </header>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+        <section class="section section--concept" id="concept">
+          <h2>Concept</h2>
+          <p>Nothing gets submitted yet. That's Stage 03. But once this stage passes, submitting is just storing to memory you already hold. This stage is the plumbing that makes io_uring "a syscall-free interface" at all.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Zig primer</p>
+            <p><a href="../primers/p3-pointers-layout.html">Deep dive: Pointers &amp; memory layout, from mmap'd bytes to typed pointers</a></p>
+          </aside>
+
+          <h3>Three regions, three magic offsets</h3>
+          <p>A ring fd isn't a file, so <code>mmap</code>'s <code>offset</code> argument isn't a file position. It's a <strong>selector</strong> that picks which kernel object you want mapped:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th><code>offset</code></th><th>constant (<code>std.os.linux</code>)</th><th>what you get</th><th>size to map</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>0x0</code></td><td><code>IORING_OFF_SQ_RING</code></td><td>SQ ring: head, tail, mask, entries, flags, dropped, index array</td><td><code>sq_off.array + sq_entries * 4</code></td></tr>
+                <tr><td><code>0x8000000</code></td><td><code>IORING_OFF_CQ_RING</code></td><td>CQ ring: head, tail, mask, entries, overflow, CQE array</td><td><code>cq_off.cqes + cq_entries * 16</code></td></tr>
+                <tr><td><code>0x10000000</code></td><td><code>IORING_OFF_SQES</code></td><td>the SQE array: <code>sq_entries</code> × 64-byte <code>io_uring_sqe</code></td><td><code>sq_entries * 64</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>Here's the kernel side, from <code>io_uring/io_uring.c</code> in v6.5 (newer kernels moved this code to <code>io_uring/memmap.c</code>):</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">io_uring/io_uring.c</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-c">// io_uring/io_uring.c: io_uring_validate_mmap_request(), paraphrased (v6.5)
+switch (offset &amp; IORING_OFF_MMAP_MASK) {
+case IORING_OFF_SQ_RING:
+case IORING_OFF_CQ_RING:
+        ptr = ctx-&gt;rings;            /* both offsets: the SAME struct io_rings */
+        break;
+case IORING_OFF_SQES:
+        ptr = ctx-&gt;sq_sqes;
+        break;
+/* ... IORING_OFF_PBUF_RING, which you'll meet in Project 3 ... */
+default:
+        return ERR_PTR(-EINVAL);
+}
+page = virt_to_head_page(ptr);
+if (sz &gt; page_size(page))            /* you can't map past the allocation */
+        return ERR_PTR(-EINVAL);</code></pre>
+          </figure>
+
+          <p><code>io_uring_mmap()</code> then <code>remap_pfn_range()</code>s those physical pages into your VMA. No copy, no buffer, no double-buffering. Your virtual addresses and the kernel's point at the same RAM.</p>
+
+          <p>Look at the first two <code>case</code> labels. On a modern kernel, the "SQ ring" and the "CQ ring" are <strong>one allocation</strong>, <code>struct io_rings</code>. That's what <code>IORING_FEAT_SINGLE_MMAP</code> (Linux 5.4) promises: "map <code>IORING_OFF_SQ_RING</code> once, big enough for both, and you have both rings." Before 5.4 they were separate allocations and needed separate mappings. That's why the protocol still has two offsets and your code still handles both cases.</p>
+
+          <h3>The real layout, byte by byte</h3>
+          <p>Here is <code>struct io_rings</code>, from <code>include/linux/io_uring_types.h</code> (abridged):</p>
+
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">include/linux/io_uring_types.h</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-c">// include/linux/io_uring_types.h (v6.5, abridged)
+struct io_uring {
+        u32 head ____cacheline_aligned_in_smp;
+        u32 tail ____cacheline_aligned_in_smp;
+};
+
+struct io_rings {
+        struct io_uring sq, cq;
+        u32 sq_ring_mask, cq_ring_mask;
+        u32 sq_ring_entries, cq_ring_entries;
+        u32 sq_dropped;
+        atomic_t sq_flags;
+        u32 cq_flags;
+        u32 cq_overflow;
+        struct io_uring_cqe cqes[] ____cacheline_aligned_in_smp;
+};</code></pre>
+          </figure>
+
+          <p><code>sq_off</code> and <code>cq_off</code> are nothing but <code>offsetof(struct io_rings, ...)</code>, filled in by <code>io_uring_create()</code>. Lay the Stage 01 numbers (<code>xray params 8</code>, LinuxKit 6.5.11) over that struct and you get the whole single mapping:</p>
+
+          <pre class="diagram">
+ mmap(fd, IORING_OFF_SQ_RING)  ==  struct io_rings  (SINGLE_MMAP: one region for both rings)
+ 8 SQ entries, 16 CQ entries
+
+ byte   ┌────────────────────────────────────────┐
+    0   │ sq.head          kernel writes         │ ◄ sq_off.head          ┐
+        │ (60 bytes padding)                     │                        │ one cache
+   64   ├────────────────────────────────────────┤                        │ line each:
+        │ sq.tail          YOU write             │ ◄ sq_off.tail          │ producer and
+  128   ├────────────────────────────────────────┤                        │ consumer never
+        │ cq.head          YOU write             │ ◄ cq_off.head          │ share a line
+  192   ├────────────────────────────────────────┤                        │
+        │ cq.tail          kernel writes         │ ◄ cq_off.tail          ┘
+  256   ├────────────────────────────────────────┤
+        │ sq_ring_mask     = 7                   │ ◄ sq_off.ring_mask     (256)
+        │ cq_ring_mask     = 15                  │ ◄ cq_off.ring_mask     (260)
+        │ sq_ring_entries  = 8                   │ ◄ sq_off.ring_entries  (264)
+        │ cq_ring_entries  = 16                  │ ◄ cq_off.ring_entries  (268)
+        │ sq_dropped                             │ ◄ sq_off.dropped       (272)
+        │ sq_flags                               │ ◄ sq_off.flags         (276)
+        │ cq_flags                               │ ◄ cq_off.flags         (280)
+        │ cq_overflow                            │ ◄ cq_off.overflow      (284)
+  288   ├────────────────────────────────────────┤
+        │ (padding to the next cache line)       │
+  320   ├────────────────────────────────────────┤
+        │ cqes[0]   16 B: user_data, res, flags  │ ◄ cq_off.cqes
+        │ cqes[1]                                │
+        │   ...                                  │
+        │ cqes[15]                               │
+  576   ├────────────────────────────────────────┤ ◄ end of CQ ring  (cqRingSize = 576)
+        │ sq_array[0..8]   u32 SQE indices       │ ◄ sq_off.array
+  608   └────────────────────────────────────────┘ ◄ end of SQ ring  (sqRingSize = 608)
+
+ mmap(fd, IORING_OFF_SQES)  (always its own mapping)
+
+ byte   ┌──────────┬──────────┬──────────┬─────┬──────────┐
+    0   │ sqes[0]  │ sqes[1]  │ sqes[2]  │ ... │ sqes[7]  │  8 × 64 B = 512
+        └──────────┴──────────┴──────────┴─────┴──────────┘
+</pre>
+
+          <p>Now the Stage 01 mystery is solved: <strong>the SQ index array lives after the CQEs.</strong> The kernel sizes the allocation in <code>rings_size()</code>: <code>struct_size(rings, cqes, cq_entries)</code>, rounded up to a cache line, and then the <code>u32</code> array. So <code>sq_off.array = ALIGN(320 + 16 × cq_entries, 64)</code>:</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>sq / cq entries</th><th>320 + 16·cq</th><th>aligned</th><th><code>sq_off.array</code> you saw</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>1 / 2</td><td>352</td><td>384</td><td>384</td></tr>
+                <tr><td>4 / 8</td><td>448</td><td>448</td><td>448</td></tr>
+                <tr><td>8 / 16</td><td>576</td><td>576</td><td>576</td></tr>
+                <tr><td>4096 / 8192</td><td>131392</td><td>131392</td><td>131392</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><strong>Under the hood: why your two "ring sizes" overlap.</strong> <code>sqRingSize</code> is "everything up to the end of the SQ array" and <code>cqRingSize</code> is "everything up to the end of the CQEs". Both are measured from the start of the <em>same</em> struct, so they aren't two regions laid end to end. They're two prefixes of one region. Under SINGLE_MMAP you map <code>max(sqRingSize, cqRingSize)</code> bytes once, and both rings are in it. On every kernel with this layout the SQ array comes last, so the max is <code>sqRingSize</code>. Take the max anyway: the ABI promises offsets, not an order, and with <code>IORING_SETUP_NO_SQARRAY</code> (below) there's no SQ array at the end at all. Also notice that <code>head</code> and <code>tail</code> each get a whole 64-byte cache line. You write SQ tail and CQ head; the kernel (possibly on another CPU) writes SQ head and CQ tail. If they shared a line, every store would bounce that line between cores ("false sharing"). Those 240 bytes of padding are a performance feature.</p>
+          </aside>
+
+          <h3>Who writes what: two single-producer, single-consumer queues</h3>
+          <p>Each ring has exactly one producer and one consumer, and each counter has exactly one writer. That's why io_uring needs no locks in shared memory, only careful load and store ordering (Stage 03).</p>
+
+          <pre class="diagram">
+        SUBMISSION QUEUE                              COMPLETION QUEUE
+   you produce, kernel consumes                 kernel produces, you consume
+
+   you ──► sqes[i] = {op, fd, ...}              kernel ──► cqes[t &amp; mask] = {user_data, res}
+   you ──► array[tail &amp; mask] = i               kernel ──► cq.tail += 1    (store-release)
+   you ──► sq.tail += 1   (store-release)       you    ──► read cqes[head &amp; mask]
+   kernel ─► reads array, copies sqes[i]        you    ──► cq.head += 1    (store-release)
+   kernel ─► sq.head += 1
+
+   ┌───────────┬───────────┬───────────┐        ┌───────────┬───────────┬───────────┐
+   │ field     │ written by│ read by   │        │ field     │ written by│ read by   │
+   ├───────────┼───────────┼───────────┤        ├───────────┼───────────┼───────────┤
+   │ sq.head   │ kernel    │ you       │        │ cq.head   │ you       │ kernel    │
+   │ sq.tail   │ you       │ kernel    │        │ cq.tail   │ kernel    │ you       │
+   │ sq_array  │ you       │ kernel    │        │ cqes[]    │ kernel    │ you       │
+   │ sqes[]    │ you       │ kernel    │        │ overflow  │ kernel    │ you       │
+   │ flags     │ kernel    │ you       │        │           │           │           │
+   │ dropped   │ kernel    │ you       │        │           │           │           │
+   └───────────┴───────────┴───────────┘        └───────────┴───────────┴───────────┘
+</pre>
+
+          <p>Why share the counters at all, instead of having <code>io_uring_enter</code> return them? Because then you can <strong>see progress without a syscall.</strong> You can check whether completions are ready by loading <code>cq.tail</code>. With SQPOLL (Project 5) a kernel thread watches your <code>sq.tail</code> and you never enter the kernel at all. The counters live in shared memory <em>so that</em> the fast path is plain loads and stores.</p>
+
+          <p>This also tells you which fields are safe to cache. <code>ring_mask</code> and <code>ring_entries</code> are written once by the kernel during setup and never again, so <code>Ring.init</code> reads them <strong>once</strong> into plain <code>u32</code> fields. <code>head</code>, <code>tail</code>, <code>flags</code>, <code>dropped</code> and <code>overflow</code> change under your feet, so you keep <strong>pointers</strong> to them. Look at the pre-declared structs and you'll see exactly this split: <code>mask: u32</code> but <code>head: *u32</code>.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p>The kernel doesn't trust these shared fields either. It keeps its own private copies (<code>ctx-&gt;sq_entries</code>, <code>ctx-&gt;cached_sq_head</code>, <code>ctx-&gt;cached_cq_tail</code>) and uses the shared mask and entries only to <em>tell you</em> the values. Scribble <code>0xFFFFFFFF</code> over <code>sq_ring_mask</code> and you break only your own process. The kernel's indexing is unaffected. That's a general rule for kernel/user shared memory: the kernel reads anything userspace can write exactly once (<code>READ_ONCE</code>), validates it, and never believes it twice.</p>
+          </aside>
+
+          <h3>The SQ indirection array: why there's a level of indirection</h3>
+          <p>The CQ is simple: slot <code>t &amp; mask</code> <em>is</em> the CQE. The SQ is not. Slot <code>tail &amp; mask</code> of the SQ ring holds a <strong><code>u32</code> index</strong> into the separate SQE array:</p>
+
+          <pre class="diagram">
+                    sq.head = 2                  sq.tail = 5
+                        ▼                             ▼
+ sq_array (in ring)  ┌─────┬─────┬─────┬─────┬─────┬─────┬─────┬─────┐
+   slot:               0     1     2     3     4     5     6     7
+   value:            │  ·  │  ·  │  6  │  1  │  6  │  ·  │  ·  │  ·  │
+                     └─────┴─────┴──┬──┴──┬──┴──┬──┴─────┴─────┴─────┘
+                                    │     │     └───────────────┐
+                                    │     └──────┐              │
+                                    ▼            ▼              ▼
+ sqes (own mmap)     ┌──────┬──────┬──────┬──────┬──────┬──────┬──────┬──────┐
+                     │ sqe0 │ sqe1 │ sqe2 │ sqe3 │ sqe4 │ sqe5 │ sqe6 │ sqe7 │
+                     └──────┴──────┴──────┴──────┴──────┴──────┴──────┴──────┘
+   the kernel will run sqes[6], then sqes[1], then sqes[6] again
+</pre>
+
+          <p>When the kernel consumes an entry, it reads <code>sq_array[head &amp; mask]</code> (with <code>READ_ONCE</code>), and if that index is <code>&gt;= sq_entries</code> it drops the entry and bumps <code>sq_dropped</code> (that's what <code>dropped</code> counts). Otherwise it copies that SQE.</p>
+
+          <p>Why the extra hop? The original design (Jens Axboe, <em>Efficient IO with io_uring</em>) decouples <em>where an SQE lives</em> from <em>when it's submitted</em>. An application can keep SQEs in fixed slots tied to its own request objects, fill them in any order, and submit them in a different order, or submit a pre-built SQE again, by writing just a 4-byte index. In practice almost every program, liburing included, uses the <strong>identity mapping</strong>, <code>array[i] = i</code>, and hands SQEs out in ring order. That's what you'll do. Fill the array once in <code>init</code>, and from then on publishing an SQE is nothing but bumping <code>sq.tail</code>:</p>
+
+          <div class="memory-strip" role="img" aria-label="Eight slots; slots 0 to 2 pending, head at slot 0, tail at slot 3">
+            <p class="memory-strip__label">sq ring · 8 slots</p>
+            <ol class="memory-strip__cells">
+              <li class="cell is-used"><span class="cell__index">0</span><span class="cell__value">sqe0</span><span class="cell__mark cell__mark--head">head</span></li>
+              <li class="cell is-used"><span class="cell__index">1</span><span class="cell__value">sqe1</span></li>
+              <li class="cell is-used"><span class="cell__index">2</span><span class="cell__value">sqe2</span></li>
+              <li class="cell"><span class="cell__index">3</span><span class="cell__value">·</span><span class="cell__mark">tail</span></li>
+              <li class="cell"><span class="cell__index">4</span><span class="cell__value">·</span></li>
+              <li class="cell"><span class="cell__index">5</span><span class="cell__value">·</span></li>
+              <li class="cell"><span class="cell__index">6</span><span class="cell__value">·</span></li>
+              <li class="cell"><span class="cell__index">7</span><span class="cell__value">·</span></li>
+            </ol>
+            <div class="memory-strip__legend"><span><i class="swatch swatch--used"></i> pending</span><span><i class="swatch"></i> free</span></div>
+          </div>
+
+          <p>(Identity mapping: slots 0..2 are pending and point at <code>sqes[0..2]</code>. No array writes needed when you publish.)</p>
+
+          <p>The kernel developers eventually agreed the hop wasn't worth it. Linux 6.6 added <code>IORING_SETUP_NO_SQARRAY</code> (it's in Zig's <code>std.os.linux</code>), which removes the array entirely: SQ slot <code>tail &amp; mask</code> simply <em>is</em> <code>sqes[tail &amp; mask]</code>. Recent liburing versions try it by default when the kernel supports it. We keep the array, because seeing the indirection is the point, and because your code then works on 5.x kernels too.</p>
+
+          <h3>From byte offsets to Zig pointers</h3>
+          <p><code>mmapShared</code> gives you a <code>sys.Region</code>, which is <code>[]align(std.heap.page_size_min) u8</code>. Every field is <code>region.ptr + offset</code>. In Zig you get there in two steps:</p>
+
+          <ol>
+            <li><code>&amp;region[off]</code> is a <code>*u8</code>. Indexing the slice also gives you a free bounds check in Debug builds, which matters (see the gotchas).</li>
+            <li><code>@ptrCast(@alignCast(...))</code> re-types it as <code>*u32</code>, <code>[*]u32</code>, <code>[*]Sqe</code> or <code>[*]Cqe</code>. <code>@alignCast</code> checks at runtime that the address really is aligned for the target type, which every offset the kernel gives you is.</li>
+          </ol>
+
+          <p>Then slice the many-pointers to their real lengths, <code>[0..sq_entries]</code> for the SQ array and the SQEs and <code>[0..cq_entries]</code> for the CQEs, and you have bounds-checked views of kernel memory. A small private helper (<code>fn u32At(region, off) *u32</code>) keeps <code>init</code> readable. Nothing in <code>Ring</code> points <em>into</em> the <code>Ring</code> struct itself, only into the mappings, so returning <code>Ring</code> by value is fine.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p><strong><code>MAP_SHARED | MAP_POPULATE</code>, <code>PROT_READ | PROT_WRITE</code>.</strong> In Zig 0.16 the <code>prot</code> and <code>flags</code> arguments of <code>linux.mmap</code> are packed structs, not integers: <code>.{ .READ = true, .WRITE = true }</code> and <code>.{ .TYPE = .SHARED, .POPULATE = true }</code>. <code>offset</code> is an <code>i64</code>. <code>MAP_POPULATE</code> pre-faults the page tables so the first touch on your hot path doesn't take a page fault. liburing passes the same flags.</p>
+          </aside>
+
+          <h3>Cleanup, and why order (mostly) doesn't matter</h3>
+          <p>Teardown is: unmap the SQEs, unmap the CQ region <strong>only if it's a different mapping</strong>, unmap the SQ region, close the fd. Under SINGLE_MMAP <code>cq_region</code> is the very same slice as <code>sq_region</code>, so a blind second <code>munmap</code> would unmap that address range twice. Today that's a harmless no-op. In a program with other threads, the range could already belong to a brand-new mapping by then, and you'd unmap someone else's memory.</p>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><strong>Under the hood: a mapping keeps the ring alive.</strong> Each <code>mmap</code> of the ring fd takes a reference on the underlying <code>struct file</code>. The ring is torn down (<code>io_uring_release()</code> → <code>io_ring_ctx_wait_and_kill()</code>) only on the <em>final</em> <code>fput</code>, when the fd <strong>and every mapping</strong> are gone. So <code>close(fd)</code> before <code>munmap</code> doesn't free anything early, and the ring survives until the last <code>munmap</code>. The flip side: <strong>leak a mapping and you leak the whole ring</strong>, its kernel memory, its worker threads, all of it, even though the fd is closed. That's why <code>deinit</code> does unmap and close together, and why <code>init</code> needs an <code>errdefer</code> for every mapping that succeeded before a later step failed.</p>
+          </aside>
+        </section>
+
+        <section class="section section--goal" id="goal">
+          <h2>Goal</h2>
+          <p class="lead">Turn an fd into a fully usable <code>Ring</code>:</p>
+          <ul>
+            <li><code>sys.mmapShared</code> / <code>sys.munmap</code>: map and unmap ring regions.</li>
+            <li><code>ring.sqRingSize</code> / <code>ring.cqRingSize</code>: how many bytes each ring needs.</li>
+            <li><code>Ring.init</code>: setup, map all three regions (or two, under SINGLE_MMAP), resolve every pointer, cache mask and entries, and fill the identity index array, all leak-free on every error path.</li>
+            <li><code>Ring.deinit</code>: unmap exactly what was mapped, close the fd.</li>
+          </ul>
+          <p>When you're done, <code>./quest test 02</code> shows 14 green checks on top of stages 00 and 01.</p>
+        </section>
+
+        <section class="section section--task" id="your-task">
+          <h2>Your task</h2>
+          <p>Implement these in order.</p>
+
+          <h3>1. <code>mmapShared</code>: <code>projects/01-xray/src/sys.zig</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/sys.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/sys.zig
+pub fn mmapShared(fd: fd_t, len: usize, offset: u64) Error!Region</code></pre>
+          </figure>
+
+          <p><code>mmap(null, len, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_POPULATE, fd, offset)</code>. Unwrap the result with your Stage 01 <code>unwrap</code> (an mmap failure is a <code>-errno</code> like any other), turn the address into a <code>[*]align(std.heap.page_size_min) u8</code> and return <code>ptr[0..len]</code>.</p>
+
+          <p>Test: <em>mmapShared maps a ring region</em>: <code>region.len</code> is exactly <code>len</code>, the address is page-aligned, and <code>*(region + sq_off.ring_entries) == 8</code> is visible through the mapping.</p>
+
+          <h3>2. <code>munmap</code>: <code>src/sys.zig</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/sys.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/sys.zig
+pub fn munmap(region: Region) void</code></pre>
+          </figure>
+
+          <p><code>linux.munmap(region.ptr, region.len)</code>, ignoring the result. There's nothing useful to do if it fails during teardown.</p>
+
+          <h3>3. <code>sqRingSize</code> and <code>cqRingSize</code>: <code>projects/01-xray/src/ring.zig</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn sqRingSize(p: *const Params) usize   // sq_off.array + sq_entries * @sizeOf(u32)
+pub fn cqRingSize(p: *const Params) usize   // cq_off.cqes + cq_entries * @sizeOf(Cqe)</code></pre>
+          </figure>
+
+          <p>Do the arithmetic in <code>usize</code>, not <code>u32</code>. Test: <em>sqRingSize / cqRingSize follow the offsets</em> compares against real params (8 entries: 608 and 576 on the Docker kernel).</p>
+
+          <h3>4. <code>Ring.init</code>: <code>src/ring.zig</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub const InitOptions = struct { flags: u32 = 0, cq_entries: u32 = 0 };
+pub fn init(entries: u32, opts: InitOptions) sys.Error!Ring</code></pre>
+          </figure>
+
+          <ol>
+            <li>Zero an <code>io_uring_params</code>, copy <code>opts.flags</code> in. If <code>opts.cq_entries != 0</code>, also set <code>IORING_SETUP_CQSIZE</code> and <code>params.cq_entries</code>. Call <code>sys.setup</code>.</li>
+            <li>If <code>features &amp; IORING_FEAT_SINGLE_MMAP</code>, map <strong>once</strong> at <code>IORING_OFF_SQ_RING</code> with <code>max(sqRingSize, cqRingSize)</code> bytes and set <code>cq_region = sq_region</code> (same slice). Otherwise map the SQ ring (<code>sqRingSize</code>) at <code>IORING_OFF_SQ_RING</code> and the CQ ring (<code>cqRingSize</code>) at <code>IORING_OFF_CQ_RING</code>.</li>
+            <li>Map the SQEs: <code>sq_entries * @sizeOf(Sqe)</code> bytes at <code>IORING_OFF_SQES</code>.</li>
+            <li>Resolve every pointer from <code>params.sq_off</code> / <code>params.cq_off</code>: <code>sq.head</code>, <code>sq.tail</code>, <code>sq.flags</code>, <code>sq.dropped</code>, <code>sq.array</code> (len <code>sq_entries</code>), <code>sq.sqes</code> (len <code>sq_entries</code>, the whole SQE region), <code>cq.head</code>, <code>cq.tail</code>, <code>cq.overflow</code>, <code>cq.cqes</code> (len <code>cq_entries</code>).</li>
+            <li>Read <code>ring_mask</code> and <code>ring_entries</code> <strong>once</strong> from each mapped ring into <code>mask</code> and <code>entries</code>.</li>
+            <li>Fill <code>sq.array</code> with the identity mapping, <code>array[i] = i</code>.</li>
+            <li>Keep the params in <code>ring.params</code>. <code>sqe_head</code>, <code>sqe_tail</code>, <code>enter_calls</code> and <code>observer</code> keep their defaults.</li>
+            <li>On any failure, undo everything that already succeeded (<code>errdefer</code>).</li>
+          </ol>
+
+          <p>Tests:</p>
+          <ul>
+            <li><em>Ring.init(8) maps the rings</em>: sq entries 8 / mask 7, cq 16 / 15, <code>array.len == 8</code>, <code>sqes.len == 8</code>, <code>cqes.len == 16</code>, <code>params.sq_entries == 8</code>, and <code>fd</code> is open.</li>
+            <li><em>head and tail start at zero</em>: all four shared counters, plus <code>sqe_head</code> / <code>sqe_tail</code>.</li>
+            <li><em>every pointer lands at its offset inside the mapped regions</em>: each pointer is exactly <code>base + offset</code>, <code>sq.sqes.ptr == sqe_region.ptr</code>, the arrays fit inside their regions, and <code>sqe_region.len &gt;= 8 * 64</code>.</li>
+            <li><em>SINGLE_MMAP: the CQ ring shares the SQ mapping</em>: <code>cq_region.ptr == sq_region.ptr</code> and <code>len &gt;= max(sqRingSize, cqRingSize)</code>.</li>
+            <li><em>the SQ index array starts as the identity mapping</em>: 16 entries, <code>array[i] == i</code>.</li>
+            <li><em>init honours cq_entries</em>: <code>init(4, .{ .cq_entries = 32 })</code> gives cq 32 / mask 31.</li>
+            <li><em>init propagates setup errors</em>: <code>init(0, .{})</code> gives <code>error.InvalidArgument</code>.</li>
+          </ul>
+
+          <h3>5. <code>Ring.deinit</code>: <code>src/ring.zig</code></h3>
+          <figure class="codeblock">
+            <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+              <button type="button" class="copy-btn">Copy</button></figcaption>
+            <pre><code class="language-zig">// src/ring.zig
+pub fn deinit(self: *Ring) void</code></pre>
+          </figure>
+
+          <p>Unmap the SQE region, unmap the CQ region <strong>only if <code>cq_region.ptr != sq_region.ptr</code></strong>, unmap the SQ region, close the fd. Optionally finish with <code>self.* = undefined;</code> so a use-after-deinit hits <code>0xaa</code> garbage in Debug instead of silently working.</p>
+
+          <p>Tests: <em>deinit closes the ring fd</em> (<code>fcntl(F_GETFD)</code> fails afterwards), <em>many rings can be created and destroyed</em> (200 × <code>init(64)</code> / <code>deinit</code>), and three that check what you can't see from the struct:</p>
+
+          <ul>
+            <li><em>the kernel sees what you write through the mappings (MAP_SHARED)</em>: the test hand-writes a NOP into <code>sqes[0]</code>, stores <code>*sq.tail = 1</code>, and checks that the kernel reads <code>SqTail: 1</code> in <code>/proc/self/fdinfo/&lt;fd&gt;</code>. Then a raw <code>io_uring_enter</code> must consume it, and the CQE must show up in <em>your</em> <code>cq</code> mapping with the right <code>user_data</code>.</li>
+            <li><em>init + deinit leave no mappings behind</em>: the number of <code>io_uring</code> lines in <code>/proc/self/maps</code> must be back where it started after <code>deinit</code>.</li>
+            <li><em>deinit unmaps every region exactly once</em>: a forked child counts your <code>munmap</code> calls per region (a seccomp filter traps <code>munmap</code> on each region's address), so unmapping the aliased CQ region a second time is caught too.</li>
+          </ul>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong><code>MAP_PRIVATE</code> looks fine until you write.</strong> A private mapping starts out showing the kernel's pages, so the tests that only <em>read</em> through the map (like the one that reads <code>ring_entries</code>) pass. But the first time <em>you</em> write (filling the identity array!), the kernel gives your process a private copy-on-write page. From then on your tail stores go into a copy the kernel never sees, and you stop seeing the kernel's head and tail updates. The MAP_SHARED test catches it:</p>
+            <div class="terminal" role="region" aria-label="Example terminal output">
+              <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+              <pre><code><span class="term-line term-fail">  ✗ the kernel sees what you write through the mappings (MAP_SHARED)</span>
+<span class="term-line">      you stored 1 into *ring.sq.tail, but the kernel still reads SqTail = 0 (from /proc/self/fdinfo/3)</span>
+<span class="term-line term-dim">      hint: map the rings with MAP_SHARED. With MAP_PRIVATE your first write copies the page, so the kernel never sees your writes and stage 03's NOPs never run</span></code></pre>
+            </div>
+            <p>The kernel looked at <em>its</em> <code>sq.tail</code>, still 0, and found nothing to do. Use <code>.TYPE = .SHARED</code>.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Under SINGLE_MMAP, map the bigger of the two sizes.</strong> Map only <code>cqRingSize</code> and the SQ array (which lives <em>after</em> the CQEs) falls off the end of your region. Zig's slice bounds check catches it the moment you take <code>&amp;sq_region[sq_off.array]</code>:</p>
+            <div class="terminal" role="region" aria-label="Example terminal output">
+              <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+              <pre><code><span class="term-line term-fail">  ✗ Ring.init(8) maps the rings</span>
+<span class="term-line">      panic: index out of bounds: index 576, len 576</span>
+<span class="term-line">thread 1 panic: index out of bounds: index 576, len 576</span></code></pre>
+            </div>
+            <p>In C this would "work". The 576-byte request is rounded up to a whole page, so the store lands in mapped memory, and you'd ship a bug that bites on a kernel with a different layout. Indexing the slice instead of doing raw <code>ptr + off</code> arithmetic is what bought you that panic.</p>
+          </aside>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong>Leaks and double unmaps don't crash, so the tests count.</strong> 200 leaked rings fit comfortably in Docker's limits, and a second <code>munmap</code> of an already-unmapped address just returns 0. As you saw in the INSIGHT above, though, a leaked mapping keeps the whole ring alive. So the last two Stage 02 tests count instead. A <code>deinit</code> that only closes the fd gives:</p>
+            <div class="terminal" role="region" aria-label="Example terminal output">
+              <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+              <pre><code><span class="term-line term-fail">  ✗ init + deinit leave no mappings behind</span>
+<span class="term-line">      2 io_uring mapping(s) still in /proc/self/maps after deinit (416 before init, 418 while the ring was up)</span>
+<span class="term-line term-dim">      hint: deinit must munmap sqe_region, sq_region and (when it is a separate mapping) cq_region, not just close the fd. A mapping keeps the ring's memory alive even after the fd is closed</span>
+<span class="term-line term-fail">  ✗ deinit unmaps every region exactly once</span>
+<span class="term-line">      deinit never unmapped sq_region (the address shared by the SQ and CQ rings), so that mapping leaks</span>
+<span class="term-line term-dim">      hint: sys.munmap(self.sq_region) in deinit</span></code></pre>
+            </div>
+            <p>(416 is every mapping the earlier tests leaked.) A blind <code>munmap(cq_region)</code> under SINGLE_MMAP gives:</p>
+            <div class="terminal" role="region" aria-label="Example terminal output">
+              <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+              <pre><code><span class="term-line term-fail">  ✗ deinit unmaps every region exactly once</span>
+<span class="term-line">      deinit unmapped the SQ/CQ ring mapping twice</span>
+<span class="term-line term-dim">      hint: with IORING_FEAT_SINGLE_MMAP, cq_region IS sq_region (same pointer). Unmap the CQ region only if cq_region.ptr != sq_region.ptr. A second munmap of that address silently unmaps whatever got mapped there in between (in a real program, another thread's memory)</span></code></pre>
+            </div>
+            <p>The rule to check by reading: every <code>mmapShared</code> in <code>init</code> needs a matching <code>errdefer</code> and a matching <code>munmap</code> in <code>deinit</code>, and the aliased CQ region needs exactly zero of each.</p>
+          </aside>
+        </section>
+
+        <section class="section section--hints" id="hints">
+          <h2>Hints</h2>
+
+          <h3>mmapShared</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: mmapShared</summary>
+              <div class="hint__body">
+                <p><code>std.os.linux.mmap</code> returns a raw <code>usize</code>, just like <code>io_uring_setup</code>. You already have the function that turns that into either an error or an address. What's left is turning an integer address into a typed, aligned slice.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: mmapShared</summary>
+              <div class="hint__body">
+                <p>Call <code>linux.mmap(null, len, prot, flags, fd, @intCast(offset))</code> with the packed-struct <code>prot</code> and <code>flags</code> from the NOTE above. <code>try unwrap(rc)</code> gives the address. Then <code>@ptrFromInt</code> into a <code>[*]align(std.heap.page_size_min) u8</code> (the alignment is in the <em>type</em>, and mmap really does return page-aligned addresses), and slice <code>[0..len]</code>. <code>munmap</code> is a one-liner over <code>region.ptr</code> and <code>region.len</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: mmapShared</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/sys.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/sys.zig
+pub fn mmapShared(fd: fd_t, len: usize, offset: u64) Error!Region {
+    const rc = linux.mmap(
+        null,
+        len,
+        .{ /* read + write */ },
+        .{ /* shared, populate */ },
+        fd,
+        @intCast(offset),
+    );
+    const addr = try unwrap(rc);
+    const ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(addr);
+    return /* ? */;
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>sqRingSize / cqRingSize</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: sqRingSize / cqRingSize</summary>
+              <div class="hint__body">
+                <p>Each ring "ends" where its last array ends. You know where each array starts (an offset) and how long it is (a count times an element size).</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: sqRingSize / cqRingSize</summary>
+              <div class="hint__body">
+                <p><code>@as(usize, p.sq_off.array) + @as(usize, p.sq_entries) * @sizeOf(u32)</code>, and the same shape with <code>cq_off.cqes</code>, <code>cq_entries</code> and <code>@sizeOf(Cqe)</code>. The widening <code>@as(usize, ...)</code> keeps the multiplication out of <code>u32</code>. With 32768 entries and a CQE32 ring you'd be closer to the edge than you think.</p>
+              </div>
+            </details>
+          </div>
+
+          <h3>Ring.init</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: Ring.init</summary>
+              <div class="hint__body">
+                <p>Think of <code>init</code> as a sequence of acquisitions, each with its own undo: fd, SQ mapping, maybe a CQ mapping, SQE mapping. Zig has a keyword that registers an undo action right after each acquisition and runs it only if a <em>later</em> step fails.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: Ring.init</summary>
+              <div class="hint__body">
+                <ol>
+                  <li><code>var p = std.mem.zeroes(Params);</code>, apply <code>opts</code>, then <code>const fd = try sys.setup(entries, &amp;p); errdefer sys.close(fd);</code>.</li>
+                  <li><code>const single = p.features &amp; linux.IORING_FEAT_SINGLE_MMAP != 0;</code>. Compute both sizes, and under <code>single</code> use the max for the SQ mapping.</li>
+                  <li>Map the SQ ring, then <code>errdefer sys.munmap(sq_region);</code>.</li>
+                  <li><code>const cq_region = if (single) sq_region else try sys.mmapShared(...)</code>, then <code>errdefer if (!single) sys.munmap(cq_region);</code>.</li>
+                  <li>Map the SQE region. It's the last fallible step, so it needs no <code>errdefer</code>. Nothing after it can fail.</li>
+                  <li>Write a helper <code>fn u32At(region: sys.Region, off: u32) *u32</code> that does <code>@ptrCast(@alignCast(&amp;region[off]))</code>. Use it for head, tail, flags, dropped and overflow, and dereference it (<code>.*</code>) for mask and entries.</li>
+                  <li>For the arrays, make many-pointers the same way (<code>[*]u32</code> at <code>sq_off.array</code>, <code>[*]Cqe</code> at <code>cq_off.cqes</code>, <code>[*]Sqe</code> at the start of the SQE region) and slice them.</li>
+                  <li>Build the <code>Ring</code> literal, run <code>for (ring.sq.array, 0..) |*slot, i| slot.* = @intCast(i);</code>, and return it.</li>
+                </ol>
+                <p>Note that <code>cq_off</code> pointers are resolved against <code>cq_region</code>, not <code>sq_region</code>, even though they're the same thing under SINGLE_MMAP. Then the non-SINGLE_MMAP path is correct for free.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: Ring.init</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/ring.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/ring.zig
+pub fn init(entries: u32, opts: InitOptions) sys.Error!Ring {
+    var p = std.mem.zeroes(Params);
+    p.flags = opts.flags;
+    if (opts.cq_entries != 0) { /* CQSIZE flag + p.cq_entries */ }
+    const fd = try sys.setup(entries, &amp;p);
+    errdefer sys.close(fd);
+
+    const single = p.features &amp; linux.IORING_FEAT_SINGLE_MMAP != 0;
+    var sq_size = sqRingSize(&amp;p);
+    const cq_size = cqRingSize(&amp;p);
+    if (single) sq_size = @max(sq_size, cq_size);
+
+    const sq_region = try sys.mmapShared(fd, sq_size, linux.IORING_OFF_SQ_RING);
+    errdefer sys.munmap(sq_region);
+    const cq_region = if (single) sq_region else /* map CQ ring */;
+    errdefer /* only if we really mapped it */;
+    const sqe_region = try sys.mmapShared(fd, /* bytes */, linux.IORING_OFF_SQES);
+
+    const so = p.sq_off;
+    const co = p.cq_off;
+    const array_ptr: [*]u32 = @ptrCast(@alignCast(&amp;sq_region[so.array]));
+    // ... sqes_ptr from sqe_region.ptr, cqes_ptr from &amp;cq_region[co.cqes]
+
+    const ring: Ring = .{
+        .fd = fd,
+        .params = p,
+        .sq = .{
+            .head = u32At(sq_region, so.head),
+            .mask = u32At(sq_region, so.ring_mask).*,
+            // ... tail, entries, flags, dropped, array, sqes
+        },
+        .cq = .{ /* head, tail, mask, entries, overflow, cqes, all from cq_region */ },
+        .sq_region = sq_region,
+        .cq_region = cq_region,
+        .sqe_region = sqe_region,
+    };
+    // identity-fill ring.sq.array
+    return ring;
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>Ring.deinit</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: Ring.deinit</summary>
+              <div class="hint__body">
+                <p>Undo <code>init</code> in reverse order. One of the three regions might not be its own mapping.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: Ring.deinit</summary>
+              <div class="hint__body">
+                <p><code>munmap</code> the SQE region. <code>if (self.cq_region.ptr != self.sq_region.ptr)</code> <code>munmap</code> the CQ region. <code>munmap</code> the SQ region. <code>sys.close(self.fd)</code>. Then <code>self.* = undefined;</code>. Compare <code>.ptr</code>, not the slices: slices aren't comparable with <code>==</code> in Zig, and pointer identity is exactly the question "is this the same mapping?".</p>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section section--checkpoint" id="checkpoint">
+          <h2>Checkpoint</h2>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest test 02</span></span></code></pre>
+          </div>
+
+          <p><strong>Before you start</strong>, with Stage 01 done, you'll see:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line">── stage 02 — Mapping the rings ──</span>
+<span class="term-line term-fail">  ✗ sqRingSize / cqRingSize follow the offsets</span>
+<span class="term-line term-dim">      TODO(stage 02): ring.sqRingSize: sq_off.array + sq_entries * 4</span>
+<span class="term-line term-dim">      This function is still a stub. Implement it (see the lesson and STAGES.md), then re-run.</span>
+
+
+<span class="term-line">Summary</span>
+<span class="term-line term-pass">  ✓ stage 00 — Zig 0.16 catch-up</span>
+<span class="term-line term-pass">  ✓ stage 01 — Hello, ring fd</span>
+<span class="term-line term-fail">  ✗ stage 02 — Mapping the rings</span>
+
+<span class="term-line">Stage 02 needs work. Fix it and run ./quest test 02 again.</span></code></pre>
+          </div>
+
+          <p><strong>When everything works:</strong></p>
+
+          <div class="checkpoint-card">
+            <p class="checkpoint-card__label">Run the checkpoint</p>
+            <div class="checkpoint-card__command"><span class="term-prompt">$</span>./quest test 02</div>
+            <div class="checkpoint-card__passing">
+              <p>Passing looks like:</p>
+              <div class="terminal" role="region" aria-label="Example terminal output">
+                <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+                <pre><code><span class="term-line">Proxy Quest · 01-xray · stages 00..02 · docker (aarch64-linux-musl)</span>
+
+<span class="term-line">building test binaries...</span>
+
+<span class="term-line">── stage 00 — Zig 0.16 catch-up ──</span>
+<span class="term-line term-pass">  ✓ writeBanner prints the exact banner line</span>
+<span class="term-line term-pass">  ✓ writeBanner does not pad two-digit stages further</span>
+<span class="term-line term-pass">  ✓ writeReport numbers lines and flushes them to the sink</span>
+<span class="term-line term-pass">  ✓ writeReport with a tiny buffer still delivers every byte</span>
+<span class="term-line term-pass">  ✓ writeReport with no lines</span>
+<span class="term-line term-pass">  ✓ parsePorts parses a clean list</span>
+<span class="term-line term-pass">  ✓ parsePorts trims whitespace and skips empty items</span>
+<span class="term-line term-pass">  ✓ parsePorts of an empty string is an empty slice</span>
+<span class="term-line term-pass">  ✓ parsePorts rejects bad ports without leaking</span>
+
+<span class="term-line term-dim">  9 passed, 0 skipped, 0 failed</span>
+
+<span class="term-line">── stage 01 — Hello, ring fd ──</span>
+<span class="term-line term-pass">  ✓ errnoOf: success values decode to 0</span>
+<span class="term-line term-pass">  ✓ errnoOf: -errno values decode to the errno</span>
+<span class="term-line term-pass">  ✓ unwrap passes results through and maps errnos to errors</span>
+<span class="term-line term-pass">  ✓ setup(8) returns a ring fd and fills in params</span>
+<span class="term-line term-pass">  ✓ setup rounds entries up to a power of two</span>
+<span class="term-line term-pass">  ✓ setup(0) fails with error.InvalidArgument</span>
+<span class="term-line term-pass">  ✓ IORING_SETUP_CQSIZE picks the CQ size</span>
+<span class="term-line term-pass">  ✓ the kernel has the features later stages rely on</span>
+<span class="term-line term-pass">  ✓ writeParams prints the exact summary</span>
+<span class="term-line term-pass">  ✓ writeParams: flags in hex, no features, unknown bits</span>
+<span class="term-line term-pass">  ✓ writeParams on a real ring</span>
+<span class="term-line term-pass">  ✓ enter with nothing to do returns 0</span>
+
+<span class="term-line term-dim">  12 passed, 0 skipped, 0 failed</span>
+
+<span class="term-line">── stage 02 — Mapping the rings ──</span>
+<span class="term-line term-pass">  ✓ sqRingSize / cqRingSize follow the offsets</span>
+<span class="term-line term-pass">  ✓ mmapShared maps a ring region</span>
+<span class="term-line term-pass">  ✓ Ring.init(8) maps the rings</span>
+<span class="term-line term-pass">  ✓ head and tail start at zero</span>
+<span class="term-line term-pass">  ✓ every pointer lands at its offset inside the mapped regions</span>
+<span class="term-line term-pass">  ✓ SINGLE_MMAP: the CQ ring shares the SQ mapping</span>
+<span class="term-line term-pass">  ✓ the SQ index array starts as the identity mapping</span>
+<span class="term-line term-pass">  ✓ init honours cq_entries</span>
+<span class="term-line term-pass">  ✓ init propagates setup errors</span>
+<span class="term-line term-pass">  ✓ deinit closes the ring fd</span>
+<span class="term-line term-pass">  ✓ many rings can be created and destroyed</span>
+<span class="term-line term-pass">  ✓ the kernel sees what you write through the mappings (MAP_SHARED)</span>
+<span class="term-line term-pass">  ✓ init + deinit leave no mappings behind</span>
+<span class="term-line term-pass">  ✓ deinit unmaps every region exactly once</span>
+
+<span class="term-line term-dim">  14 passed, 0 skipped, 0 failed</span>
+
+<span class="term-line">Summary</span>
+<span class="term-line term-pass">  ✓ stage 00 — Zig 0.16 catch-up</span>
+<span class="term-line term-pass">  ✓ stage 01 — Hello, ring fd</span>
+<span class="term-line term-pass">  ✓ stage 02 — Mapping the rings</span>
+
+<span class="term-line">All stages up to 02 pass. Next: ./quest test 03</span></code></pre>
+              </div>
+            </div>
+            <div class="checkpoint-card__actions">
+              <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark stage complete</button>
+              <small>Marks this stage done on this device.</small>
+            </div>
+          </div>
+
+          <p>No new CLI subcommand this time. <code>xray nop</code> arrives once your ring can submit in Stage 03. If you want to see your mapping with your own eyes, that's the first stretch goal.</p>
+        </section>
+
+        <section class="section section--stretch" id="stretch-goal">
+          <h2>Stretch goal</h2>
+          <p>Optional and untested. Keep <code>./quest test 02</code> green.</p>
+          <ol>
+            <li><strong>Hexdump the ring.</strong> In a scratch program run under <code>./quest shell</code>, <code>Ring.init(8)</code> and dump the first <code>sqRingSize</code> bytes of <code>sq_region</code> as 16 bytes per line. Find <code>07 00 00 00</code> at 256 (sq mask), <code>0f 00 00 00</code> at 260 (cq mask), <code>08</code> at 264, <code>10</code> at 268, and your identity array <code>00 01 02 ... 07</code> (as <code>u32</code>s) at 576.</li>
+            <li><strong>Find your mappings in <code>/proc/self/maps</code>.</strong> Print the lines that mention <code>io_uring</code> while a ring is alive. How many mappings does a SINGLE_MMAP ring have, and how big are they after page rounding? Compare <code>init(8)</code> with <code>init(4096)</code>. When does the ring region spill past one page?</li>
+            <li><strong>Exercise the old path.</strong> Temporarily pretend SINGLE_MMAP is absent (treat <code>single</code> as <code>false</code>) and run the tests. The SINGLE_MMAP test fails, as it should, and everything else must still pass with two separate mappings. Then print both region addresses: they differ, yet <code>cq.head</code> and <code>sq.head</code> live in the same kernel <code>struct io_rings</code>. Write a value through <code>cq_region</code> at <code>cq_off.head</code> and read it back through <code>sq_region</code> at the same offset. Restore the real check afterwards.</li>
+            <li><strong>Try <code>IORING_SETUP_NO_SQARRAY</code>.</strong> On a 6.6+ kernel (Docker Desktop's 6.5 will say <code>InvalidArgument</code>, which is itself a useful lesson in feature-probing), create a ring with that flag and see what <code>sq_off.array</code> and <code>sqRingSize</code> look like. Your <code>init</code> would need a branch: no array to resolve and no identity fill.</li>
+          </ol>
+        </section>
+
+        <section class="section section--reading" id="further-reading">
+          <h2>Further reading</h2>
+          <ul class="reading-list">
+            <li><strong>Man pages</strong>: <code>io_uring_setup(2)</code> (the mmap offsets, <code>IORING_FEAT_SINGLE_MMAP</code>, and C snippets mapping all three regions), <code>io_uring(7)</code> (the shared-memory model, who writes which counter, and a complete example program), <code>mmap(2)</code> (<code>MAP_SHARED</code> vs <code>MAP_PRIVATE</code>, <code>MAP_POPULATE</code>), <code>munmap(2)</code>, <code>proc_pid_maps(5)</code>.</li>
+            <li><strong>Kernel source</strong> (<a href="https://elixir.bootlin.com/linux/v6.5/source" target="_blank" rel="noopener">https://elixir.bootlin.com/linux/v6.5/source</a>):
+              <ul>
+                <li><code>include/linux/io_uring_types.h</code>: <code>struct io_uring</code>, <code>struct io_rings</code> (the layout diagram above), <code>struct io_ring_ctx</code> (<code>rings</code>, <code>sq_array</code>, <code>sq_sqes</code>, <code>cached_sq_head</code>, <code>cached_cq_tail</code>)</li>
+                <li><code>io_uring/io_uring.c</code>: <code>rings_size()</code> (why the SQ array follows the CQEs), <code>io_allocate_scq_urings()</code>, <code>io_uring_create()</code> (the <code>sq_off</code>/<code>cq_off</code> fill-in), <code>io_uring_validate_mmap_request()</code> and <code>io_uring_mmap()</code> (the offset switch), <code>io_get_sqe()</code> (the indirection array read, and <code>sq_dropped</code>), <code>io_uring_release()</code> and <code>io_ring_ctx_wait_and_kill()</code> (teardown on the last reference)</li>
+                <li><code>io_uring/memmap.c</code> (6.10+): where the mmap code lives on newer kernels</li>
+                <li><code>include/uapi/linux/io_uring.h</code>: <code>IORING_OFF_*</code>, <code>struct io_sqring_offsets</code>, <code>struct io_cqring_offsets</code>, <code>IORING_SETUP_NO_SQARRAY</code></li>
+              </ul>
+            </li>
+            <li><strong>liburing</strong> (<a href="https://github.com/axboe/liburing" target="_blank" rel="noopener">https://github.com/axboe/liburing</a>), <code>src/setup.c</code>: <code>io_uring_mmap()</code> and <code>io_uring_setup_ring_pointers()</code> do exactly what your <code>Ring.init</code> does, in C, and <code>io_uring_unmap_rings()</code> has the same "don't unmap the CQ twice" check as your <code>deinit</code>.</li>
+            <li><strong>Jens Axboe, "Efficient IO with io_uring"</strong> (<a href="https://kernel.dk/io_uring.pdf" target="_blank" rel="noopener">https://kernel.dk/io_uring.pdf</a>): the sections on ring setup and the SQ index array.</li>
+            <li><strong>Zig std</strong> (<code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/os/linux.zig</code>): <code>mmap</code>, <code>munmap</code>, <code>PROT</code>, <code>MAP</code>, <code>IORING_OFF_SQ_RING</code> / <code>IORING_OFF_CQ_RING</code> / <code>IORING_OFF_SQES</code>, <code>io_uring_cqe</code>. Also <code>linux/io_uring_sqe.zig</code> for the 64-byte SQE.</li>
+            <li><strong>In this repo</strong>: <code>projects/01-xray/STAGES.md</code> (Stage 02 contract), <code>projects/01-xray/tests/stage02.zig</code>, and the doc comments on <code>SubmissionQueue</code> and <code>CompletionQueue</code> in <code>projects/01-xray/src/ring.zig</code>.</li>
+          </ul>
+        </section>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Stage navigation">
+        <a class="stage-nav__link stage-nav__link--prev" href="01-hello-ring-fd.html">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">Stage 01 · Hello, ring fd</span>
+        </a>
+        <a class="stage-nav__link stage-nav__link--next" href="03-first-light-nop.html">
+          <span class="stage-nav__dir">Next →</span>
+          <span class="stage-nav__title">Stage 03 · First light: NOP</span>
+        </a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="../index.html">Course home</a></p>
+  </footer>
+</body>
+</html>

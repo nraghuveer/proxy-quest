@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Proxy Quest: a guided course to learn Zig 0.16, io_uring internals and NVMe by building a reverse proxy.">
+  <title>Proxy Quest</title>
+  <link rel="stylesheet" href="assets/style.css">
+  <script src="assets/lesson.js" defer></script>
+</head>
+<body class="home-page">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li aria-current="page">Course home</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="home">
+
+    <section class="hero" aria-labelledby="hero-title">
+      <p class="stage-badge">Guided course · 5 projects</p>
+      <h1 id="hero-title">Proxy Quest: learn Zig, io_uring &amp; NVMe by building a fun reverse proxy</h1>
+      <p class="lead">Five projects, one proxy. You write every line that matters: the ring, the event loop, the chaos, the cache and the raw NVMe path. Each stage ends with a test you can run.</p>
+      <div class="hero__actions">
+        <a class="btn btn--primary" href="01-xray/00-zig-catchup.html">Start Stage 00</a>
+        <a class="btn btn--ghost" href="#course-map">See the course map</a>
+      </div>
+    </section>
+
+    <section class="home-section" id="how-it-works" aria-labelledby="how-title">
+      <h2 id="how-title">How this works</h2>
+      <ol class="steps">
+        <li>
+          <p><strong>Read the lesson.</strong> Each stage opens with the concept, the goal and your task.</p>
+        </li>
+        <li>
+          <p><strong>Implement the stubs</strong> in <code>projects/01-xray/src</code>. Unfinished functions panic with <code>TODO stage N</code> or return <code>error.Unimplemented</code>.</p>
+        </li>
+        <li>
+          <p><strong>Run <code>./quest test NN</code></strong> for the stage you are on. Earlier stages re-run as regression tests.</p>
+        </li>
+        <li>
+          <p><strong>Use hints only if stuck.</strong> They are tiered: a nudge, then an approach, then a near-solution. Try for a while before opening the next one.</p>
+        </li>
+      </ol>
+      <aside class="callout callout--warning">
+        <p class="callout__title">Spoiler</p>
+        <p>The reference solution lives in <code>.reference/</code>. Reading it skips the learning, and the tests will not tell you that you did. Look only after your checkpoint passes, or after you have given up on a stage on purpose.</p>
+      </aside>
+    </section>
+
+    <section class="home-section" id="setup" aria-labelledby="setup-title">
+      <h2 id="setup-title">Setup</h2>
+      <ol class="steps">
+        <li>
+          <p><strong>Install the toolchain.</strong> Zig 0.16.0 and Docker. The host is macOS on arm64; code is cross-compiled to <code>aarch64-linux-musl</code>.</p>
+        </li>
+        <li>
+          <p><strong>Get the repo</strong> and change into its root directory. Every command in the lessons runs from there.</p>
+        </li>
+        <li>
+          <p><strong>Check your environment</strong> with the doctor command. It verifies Zig, Docker and the seccomp setting that io_uring needs.</p>
+        </li>
+      </ol>
+      <div class="terminal" role="region" aria-label="Example output of the doctor command">
+        <div class="terminal__bar">
+          <span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span>
+          <span class="terminal__title">zsh</span>
+        </div>
+        <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest doctor</span></span>
+<span class="term-line term-pass">✓ zig 0.16.0 found</span>
+<span class="term-line term-pass">✓ docker daemon reachable</span>
+<span class="term-line term-pass">✓ io_uring allowed in test container (seccomp=unconfined)</span>
+<span class="term-line term-pass">✓ ready: project 01-xray</span></code></pre>
+      </div>
+    </section>
+
+    <section class="home-section" id="course-map" aria-labelledby="map-title">
+      <h2 id="map-title">Course map</h2>
+      <p>Five projects, each one a working piece of the proxy. Progress is saved in this browser.</p>
+
+      <div class="project-grid">
+
+        <article class="project-card project-card--featured" id="project-01-xray" data-project="01-xray" aria-labelledby="p1-title">
+          <p class="project-card__num">Project 01</p>
+          <span class="badge badge--active">Open now</span>
+          <h3 id="p1-title">X-Ray</h3>
+          <p>Build io_uring from raw syscalls, then a first TCP reverse proxy and a live ring visualizer.</p>
+          <div class="progress-bar" data-progress-bar role="progressbar" aria-label="X-Ray progress" aria-valuemin="0" aria-valuemax="9" aria-valuenow="0">
+            <span class="progress-bar__fill" data-progress-fill></span>
+          </div>
+          <p class="progress-text" data-progress-text>0 of 9 stages complete</p>
+          <ol class="stage-links">
+            <li class="stage-item" data-stage="01-xray/00"><a href="01-xray/00-zig-catchup.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">00</span>Zig 0.16 catch-up</a></li>
+            <li class="stage-item" data-stage="01-xray/01"><a href="01-xray/01-hello-ring-fd.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">01</span>Hello, ring fd</a></li>
+            <li class="stage-item" data-stage="01-xray/02"><a href="01-xray/02-mapping-the-rings.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">02</span>Mapping the rings</a></li>
+            <li class="stage-item" data-stage="01-xray/03"><a href="01-xray/03-first-light-nop.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">03</span>First light: NOP</a></li>
+            <li class="stage-item" data-stage="01-xray/04"><a href="01-xray/04-batching-and-pressure.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">04</span>Batching &amp; pressure</a></li>
+            <li class="stage-item" data-stage="01-xray/05"><a href="01-xray/05-real-io-files-nvme.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">05</span>Real I/O: files &amp; NVMe</a></li>
+            <li class="stage-item" data-stage="01-xray/06"><a href="01-xray/06-echo-on-the-ring.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">06</span>Echo on the ring</a></li>
+            <li class="stage-item" data-stage="01-xray/07"><a href="01-xray/07-first-reverse-proxy.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">07</span>The first reverse proxy</a></li>
+            <li class="stage-item" data-stage="01-xray/08"><a href="01-xray/08-xray-vision.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">08</span>X-Ray vision</a></li>
+          </ol>
+        </article>
+
+        <article class="project-card project-card--featured" id="zig-primers" data-project="primers" data-progress-noun="primers read" aria-labelledby="primers-title">
+          <p class="project-card__num">Side track</p>
+          <span class="badge badge--active">Open now</span>
+          <h3 id="primers-title">Zig Primers</h3>
+          <p>Deep dives into the Zig you need along the way. Each lesson links the primer it relies on, so read each one when that stage comes up.</p>
+          <div class="progress-bar" data-progress-bar role="progressbar" aria-label="Primers progress" aria-valuemin="0" aria-valuemax="8" aria-valuenow="0">
+            <span class="progress-bar__fill" data-progress-fill></span>
+          </div>
+          <p class="progress-text" data-progress-text>0 of 8 primers read</p>
+          <ol class="stage-links">
+            <li class="stage-item" data-stage="primers/p1"><a href="primers/p1-interfaces.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P1</span>Interfaces <span class="progress-text" style="display:inline">· stage 00</span></a></li>
+            <li class="stage-item" data-stage="primers/p2"><a href="primers/p2-errors.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P2</span>Errors in depth <span class="progress-text" style="display:inline">· stage 01</span></a></li>
+            <li class="stage-item" data-stage="primers/p3"><a href="primers/p3-pointers-layout.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P3</span>Pointers &amp; layout <span class="progress-text" style="display:inline">· stage 02</span></a></li>
+            <li class="stage-item" data-stage="primers/p4"><a href="primers/p4-atomics.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P4</span>Atomics &amp; memory model <span class="progress-text" style="display:inline">· stage 03</span></a></li>
+            <li class="stage-item" data-stage="primers/p5"><a href="primers/p5-comptime.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P5</span>comptime &amp; generics <span class="progress-text" style="display:inline">· stage 04</span></a></li>
+            <li class="stage-item" data-stage="primers/p6"><a href="primers/p6-allocators.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P6</span>Allocators <span class="progress-text" style="display:inline">· stage 05</span></a></li>
+            <li class="stage-item" data-stage="primers/p7"><a href="primers/p7-async-io.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P7</span>Async I/O (std.Io) <span class="progress-text" style="display:inline">· stage 06–07</span></a></li>
+            <li class="stage-item" data-stage="primers/p8"><a href="primers/p8-packed-bits.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P8</span>Packed structs &amp; bits <span class="progress-text" style="display:inline">· stage 06</span></a></li>
+          </ol>
+        </article>
+
+        <article class="project-card project-card--soon" aria-labelledby="p2-title">
+          <p class="project-card__num">Project 02</p>
+          <span class="badge">Coming soon</span>
+          <h3 id="p2-title">Gremlin</h3>
+          <p>A chaos proxy: timeouts, linked timeouts and cancellation.</p>
+        </article>
+
+        <article class="project-card project-card--soon" aria-labelledby="p3-title">
+          <p class="project-card__num">Project 03</p>
+          <span class="badge">Coming soon</span>
+          <h3 id="p3-title">Black Box</h3>
+          <p>Record and replay traffic to NVMe: multishot, buffer rings and linked fsync.</p>
+        </article>
+
+        <article class="project-card project-card--soon" aria-labelledby="p4-title">
+          <p class="project-card__num">Project 04</p>
+          <span class="badge">Coming soon</span>
+          <h3 id="p4-title">Hoarder</h3>
+          <p>An O_DIRECT NVMe cache with registered buffers, fixed files, SEND_ZC and IOPOLL.</p>
+        </article>
+
+        <article class="project-card project-card--soon" aria-labelledby="p5-title">
+          <p class="project-card__num">Project 05</p>
+          <span class="badge">Coming soon</span>
+          <h3 id="p5-title">No-FS CDN</h3>
+          <p>A raw NVMe namespace via URING_CMD passthrough, with SQE128/CQE32 and SQPOLL.</p>
+        </article>
+
+      </div>
+    </section>
+
+  </main>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · Zig 0.16 · io_uring · NVMe</p>
+  </footer>
+</body>
+</html>

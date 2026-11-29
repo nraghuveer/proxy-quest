@@ -1,0 +1,397 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Primer P3 · Pointers &amp; memory layout — Proxy Quest</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/lesson.js" defer></script>
+</head>
+<body data-stage="primers/p3">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="../index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li>Zig Primers</li>
+          <li aria-current="page">P3</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Course stages">
+      <nav aria-label="Zig primers">
+        <p class="sidebar__title">ZIG PRIMERS</p>
+        <ol class="stage-list">
+          <li class="stage-item" data-stage="primers/p1"><a href="p1-interfaces.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P1</span><span class="stage-name">Interfaces</span></a></li>
+          <li class="stage-item" data-stage="primers/p2"><a href="p2-errors.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P2</span><span class="stage-name">Errors in depth</span></a></li>
+          <li class="stage-item is-current" data-stage="primers/p3"><a href="p3-pointers-layout.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P3</span><span class="stage-name">Pointers &amp; layout</span></a></li>
+          <li class="stage-item" data-stage="primers/p4"><a href="p4-atomics.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P4</span><span class="stage-name">Atomics &amp; memory model</span></a></li>
+          <li class="stage-item" data-stage="primers/p5"><a href="p5-comptime.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P5</span><span class="stage-name">comptime &amp; generics</span></a></li>
+          <li class="stage-item" data-stage="primers/p6"><a href="p6-allocators.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P6</span><span class="stage-name">Allocators</span></a></li>
+          <li class="stage-item" data-stage="primers/p7"><a href="p7-async-io.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P7</span><span class="stage-name">Async I/O (std.Io)</span></a></li>
+          <li class="stage-item" data-stage="primers/p8"><a href="p8-packed-bits.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">P8</span><span class="stage-name">Packed structs &amp; bits</span></a></li>
+        </ol>
+        <p><a href="../01-xray/00-zig-catchup.html">← Back to Project 1 · X-Ray</a></p>
+        <p><a href="../index.html">Course home</a></p>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">PRIMER P3</p>
+          <h1>Pointers &amp; memory layout</h1>
+          <p class="lead">io_uring is, at heart, a contract about <strong>bytes at offsets</strong>. The kernel hands you a file descriptor and a table of numbers (<code>sq_off.head = 0</code>, <code>sq_off.tail = 64</code>, <code>sq_off.array = 576</code>, …) and says: map this, and the thing you want is <em>that many bytes in</em>. To work with that you need Zig's pointer types, alignment, casts and struct layout, and you need to be precise about all of them.</p>
+          <p class="lesson-meta"><span>Zig Primers</span><span class="meta-time">~22 min</span></p>
+          <ul class="chips"><li class="chip">*T, [*]T, []T, [*:0]T, *[N]T</li><li class="chip">alignment &amp; @alignCast</li><li class="chip">@ptrCast / @intFromPtr</li><li class="chip">extern vs packed structs</li><li class="chip">@offsetOf / @sizeOf</li><li class="chip">volatile</li></ul>
+          <p><strong>Used in:</strong> <a href="../01-xray/01-hello-ring-fd.html">Stage 01 · Hello, ring fd</a>, <a href="../01-xray/02-mapping-the-rings.html">Stage 02 · Mapping the rings</a>, <a href="../01-xray/03-first-light-nop.html">Stage 03 · First light: NOP</a>, <a href="../01-xray/05-real-io-files-nvme.html">Stage 05 · Real I/O: files &amp; NVMe</a>, <a href="../01-xray/06-echo-on-the-ring.html">Stage 06 · Echo on the ring</a>, <a href="../01-xray/07-first-reverse-proxy.html">Stage 07 · The first reverse proxy</a></p>
+        </header>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+<p>This primer goes through the pointer family, alignment as part of a type, the casting builtins, the three struct layouts, and how to turn "a mapped region plus a byte offset" into a typed pointer, which is stage 02's core move. It ends with <code>volatile</code> and why it's <em>not</em> what you want for the ring.</p>
+<p>All examples: <code>examples/p3_pointers.zig</code> and <code>examples/p3_exercises.zig</code>.</p>
+<figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">sh</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-sh">cd lessons/_content/primers/examples
+zig test p3_pointers.zig</code></pre>
+</figure>
+
+<section class="section section--goal" id="tldr">
+  <h2>TL;DR</h2>
+<ul><li><code>*T</code> points at one thing. <code>*[N]T</code> points at an array whose length is in the <em>type</em>. <code>[*]T</code> points at an unknown number of things (indexable, no bounds). <code>[]T</code> is <code>[*]T</code> plus a runtime <code>len</code>. <code>[*:0]T</code> is "many, until a 0", which is how C strings look.</li><li><strong>Alignment is part of the pointer type</strong>: <code>*align(4096) u8</code>, <code>[]align(std.heap.page_size_min) u8</code>. Losing alignment is implicit. Gaining it takes <code>@alignCast</code>, which is checked in Debug.</li><li><code>@ptrCast</code> reinterprets the pointee type, <code>@intFromPtr</code>/<code>@ptrFromInt</code> convert between pointers and addresses, and <code>@bitCast</code> reinterprets values. None of them convert data.</li><li>Auto <code>struct</code> layout is <strong>unspecified</strong> (fields may be reordered). <code>extern struct</code> follows the C ABI (declaration order, natural alignment, padding), which is what the kernel ABI needs. <code>packed struct</code> is bit-exact with no padding, backed by an integer, which suits flag words.</li><li>To get a typed pointer from a region and an offset: do the byte arithmetic on a <code>[*]u8</code>, then <code>@ptrCast(@alignCast(...))</code> to the type you need.</li><li><code>volatile</code> is for <strong>memory-mapped I/O</strong>. It doesn't make anything atomic or ordered between CPUs. For shared-memory rings, use atomics (primer P4).</li></ul>
+</section>
+
+<section class="section section--concept" id="the-pointer-family">
+  <h2>The pointer family</h2>
+<figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p3_pointers.zig</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-zig">// examples/p3_pointers.zig
+var arr = [_]u8{ 'r', 'i', 'n', 'g', 0 };
+
+const one: *u8 = &amp;arr[0]; // exactly one u8
+const whole: *[5]u8 = &amp;arr; // one array: the length is in the TYPE
+const many: [*]u8 = &amp;arr; // unknown count: indexable, no bounds
+const slice: []u8 = arr[0..4]; // ptr + runtime len
+const cstr: [*:0]const u8 = arr[0..4 :0]; // unknown count, ends at a 0</code></pre>
+</figure>
+<pre class="diagram"> memory:      ┌─────┬─────┬─────┬─────┬─────┐
+              │ 'r' │ 'i' │ 'n' │ 'g' │  0  │
+              └─────┴─────┴─────┴─────┴─────┘
+               ▲
+ *u8      ─────┤  one element. p.*  (no indexing)
+ *[5]u8   ─────┤  len 5 known at comptime. p[i], p.len, bounds-checked
+ [*]u8    ─────┤  "some number of". p[i], p[a..b], NO bounds, no .len
+ []u8     ─────┤  { ptr, len = 4 }  two words, bounds-checked
+ [*:0]u8  ─────┘  "until the 0". std.mem.span(p) -&gt; [:0]u8</pre>
+<div class="table-wrap"><table class="table"><thead><tr><th>Type</th><th>Size</th><th><code>.len</code>?</th><th>Bounds checked?</th><th>Typical source</th></tr></thead><tbody><tr><td><code>*T</code></td><td>1 word</td><td>–</td><td>–</td><td><code>&amp;x</code></td></tr><tr><td><code>*[N]T</code></td><td>1 word</td><td>comptime <code>N</code></td><td>yes</td><td><code>&amp;array</code>, <code>slice[a..b]</code> with comptime bounds</td></tr><tr><td><code>[*]T</code></td><td>1 word</td><td>no</td><td><strong>no</strong></td><td><code>slice.ptr</code>, C APIs, mmap'd memory</td></tr><tr><td><code>[]T</code></td><td>2 words</td><td>runtime</td><td>yes</td><td><code>array[a..b]</code>, allocators</td></tr><tr><td><code>[*:0]T</code></td><td>1 word</td><td>scan for 0</td><td>no</td><td>string literals, C strings, syscall paths</td></tr></tbody></table></div>
+<p><strong>Coercions go from "more known" to "less known"</strong> and never the other way:</p>
+<figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p3_pointers.zig</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-zig">// examples/p3_pointers.zig
+const p: *[4]u32 = &amp;arr;
+const s: []u32 = p; // *[N]T -&gt; []T (length comes along)
+const m: [*]u32 = p; // *[N]T -&gt; [*]T (length dropped)
+const back: []u32 = m[0..4]; // [*]T -&gt; []T needs you to supply the length
+
+const two = arr[1..3]; // comptime-known bounds...
+// @TypeOf(two) == *[2]u32       ...give an array pointer, not a slice</code></pre>
+</figure>
+<p>Sentinels and string literals:</p>
+<figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p3_pointers.zig</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-zig">// examples/p3_pointers.zig
+const lit = "/tmp/f";
+// @TypeOf(lit) == *const [6:0]u8
+const as_slice: []const u8 = lit;
+const as_cstr: [*:0]const u8 = lit; // what openDirect(path: [*:0]const u8) wants</code></pre>
+</figure>
+<p>Stage 05's <code>openDirect(path: [*:0]const u8)</code> takes a C string because <code>open(2)</code> does. A literal coerces directly. A runtime <code>[]const u8</code> needs a copy with a 0 appended (for example <code>std.posix.toPosixPath</code>, or <code>gpa.dupeZ</code>).</p>
+<p>Two more facts: <code>?*T</code> is the same size as <code>*T</code> (address 0 means <code>null</code>), and <code>[*c]T</code> exists only for translated C code. Don't write it yourself.</p>
+</section>
+
+<section class="section section--concept" id="alignment-is-part-of-the-type">
+  <h2>Alignment is part of the type</h2>
+<p>Every type has a natural alignment (<code>@alignOf(u32) == 4</code>, <code>@alignOf(linux.io_uring_sqe) == 8</code>), and a pointer's type records the alignment it <strong>guarantees</strong>. By default, <code>*u32</code> means <code>*align(4) u32</code>.</p>
+<p>You can ask for more:</p>
+<figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p3_pointers.zig</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-zig">// examples/p3_pointers.zig
+var page: [4096]u8 align(4096) = undefined;
+const p: *align(4096) [4096]u8 = &amp;page;
+const loose: []u8 = p; // dropping alignment: always allowed
+const tight: []align(4096) u8 = @alignCast(loose); // regaining it: checked</code></pre>
+</figure>
+<p><code>@alignCast</code> tells the compiler "trust me, this address is aligned". In Debug and ReleaseSafe it <em>checks</em> that claim:</p>
+<figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">text</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-text">thread 5060854 panic: incorrect alignment
+ac.zig:9:21: 0x104691ce3 in main (ac)
+    const p: *u32 = @ptrCast(@alignCast(&amp;buf[off]));</code></pre>
+</figure>
+<p>Where you'll meet it in the course:</p>
+<ul><li><strong><code>sys.Region = []align(std.heap.page_size_min) u8</code></strong> (stage 02). <code>mmap</code> returns page-aligned memory, and the type says so. <code>std.posix.mmap</code> returns exactly this type.</li><li><p><strong><code>fileio.allocAligned</code> → <code>[]align(4096) u8</code></strong> (stage 05). O_DIRECT requires the buffer address, length and file offset to be aligned to the logical block size, and the type carries the address half of that promise:</p>
+<figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p3_pointers.zig</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-zig">// examples/p3_pointers.zig
+const buf = try gpa.alignedAlloc(u8, .fromByteUnits(4096), 8192);
+defer gpa.free(buf);
+// @TypeOf(buf) == []align(4096) u8</code></pre>
+</figure>
+<p>Stage 05's misaligned test then hands the kernel <code>buf[1..]</code>, which is a plain <code>[]u8</code>, and the kernel answers <code>EINVAL</code>.</p></li></ul>
+<aside class="callout callout--note"><p class="callout__title">Note</p><p><code>std.heap.page_size_min</code> depends on the <strong>target</strong>. On your Mac (<code>aarch64-macos</code>) it's <strong>16384</strong>, because Apple silicon uses 16 KiB pages. For the course's <code>aarch64-linux-musl</code> builds it's <strong>4096</strong>, with <code>page_size_max = 65536</code>, since arm64 Linux kernels can be configured with 4K, 16K or 64K pages. <code>std.heap.pageSize()</code> gives the real value at runtime. That's why the course uses <code>page_size_min</code> in the <code>Region</code> type and never a hard-coded 4096.</p></aside>
+</section>
+
+<section class="section section--concept" id="reinterpreting-the-cast-builtins">
+  <h2>Reinterpreting: the cast builtins</h2>
+<div class="table-wrap"><table class="table"><thead><tr><th>Builtin</th><th>From → to</th><th>Changes bits?</th><th>Checked?</th></tr></thead><tbody><tr><td><code>@ptrCast(p)</code></td><td>pointer → pointer of another pointee type</td><td>no</td><td>no</td></tr><tr><td><code>@alignCast(p)</code></td><td>pointer → same pointer, more alignment</td><td>no</td><td><strong>yes</strong> (Debug/ReleaseSafe)</td></tr><tr><td><code>@intFromPtr(p)</code></td><td>pointer → <code>usize</code></td><td>no</td><td>no</td></tr><tr><td><code>@ptrFromInt(n)</code></td><td><code>usize</code> → pointer</td><td>no</td><td>null/alignment in safe modes</td></tr><tr><td><code>@bitCast(v)</code></td><td>value → value of the same bit size</td><td>no</td><td>no</td></tr><tr><td><code>@intCast</code>/<code>@truncate</code></td><td>int → int</td><td>maybe</td><td><code>@intCast</code> yes</td></tr></tbody></table></div>
+<p>All of them take the destination type from the <strong>result location</strong>: <code>const x: *u32 = @ptrCast(...)</code>.</p>
+<figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p3_pointers.zig</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-zig">// examples/p3_pointers.zig
+var word: u32 align(4) = 0x11223344;
+const bytes: *[4]u8 = @ptrCast(&amp;word);
+// bytes[0] == 0x44: little-endian (arm64 and x86_64 both)
+
+var raw: [8]u8 align(4) = .{ 1, 0, 0, 0, 2, 0, 0, 0 };
+const words: *[2]u32 = @ptrCast(@alignCast(&amp;raw));
+// words[1] == 2</code></pre>
+</figure>
+<p>Going from a <em>less</em> aligned pointer (a <code>u8</code> array) to a <em>more</em> aligned one (<code>u32</code>) needs both builtins: <code>@alignCast</code> to justify the alignment and <code>@ptrCast</code> to change the type. The nesting order <code>@ptrCast(@alignCast(x))</code> is the idiom. Both infer from the same result type.</p>
+<p><code>@intFromPtr</code> is how buffers reach the kernel. An io_uring SQE stores addresses as plain <code>u64</code>:</p>
+<figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p3_pointers.zig</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-zig">// examples/p3_pointers.zig
+var x: u64 = 7;
+const sqe_addr: u64 = @intFromPtr(&amp;x);
+const p: *u64 = @ptrFromInt(sqe_addr);
+p.* += 1; // x == 8</code></pre>
+</figure>
+<p>You'll write <code>sqe.addr = @intFromPtr(buf.ptr)</code> in stage 05's <code>prepRead</code>. In stage 06, ACCEPT's <code>off</code> field holds a <em>pointer</em> to the socklen (<code>@intFromPtr(addrlen)</code>), while in stage 07 CONNECT's <code>off</code> holds the length <em>value</em>. The tests check both. They're both <code>u64</code> fields, so the type system can't tell them apart for you, and that's exactly why it's a gotcha.</p>
+<aside class="callout callout--warning"><p class="callout__title">Gotcha</p><p>Once an address is a <code>u64</code> inside an SQE, <strong>Zig's lifetime reasoning is gone</strong>. If the buffer is a stack variable in a function that returns before the CQE arrives, the kernel writes into a dead stack frame. That's why stage 05 drains in-flight reads before returning on error ("the kernel may still be writing into <code>buf</code>") and why stage 07's <code>Proxy</code> must not move while SQEs point into it.</p></aside>
+</section>
+
+<section class="section section--concept" id="struct-layout-auto-extern-packed">
+  <h2>Struct layout: auto, <code>extern</code>, <code>packed</code></h2>
+<figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p3_pointers.zig</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-zig">// examples/p3_pointers.zig
+const Auto = struct { a: u8, b: u32, c: u8 };
+const Extern = extern struct { a: u8, b: u32, c: u8 };
+const Packed = packed struct { a: u8, b: u32, c: u8 };</code></pre>
+</figure>
+<pre class="diagram"> extern struct { a: u8, b: u32, c: u8 }      @sizeOf == 12, @alignOf == 4
+ offset: 0    1    2    3    4    5    6    7    8    9   10   11
+        ┌────┬────┬────┬────┬────┬────┬────┬────┬────┬────┬────┬────┐
+        │ a  │ pad│ pad│ pad│ b  │ b  │ b  │ b  │ c  │ pad│ pad│ pad│
+        └────┴────┴────┴────┴────┴────┴────┴────┴────┴────┴────┴────┘
+                              ▲ @offsetOf(Extern, "b") == 4      ▲ tail padding: size is a
+                                                                   multiple of the alignment
+ auto struct (same fields)                   @sizeOf == 8 on 0.16 (compiler reordered: b, a, c)
+        ┌────┬────┬────┬────┬────┬────┬────┬────┐
+        │ b  │ b  │ b  │ b  │ a  │ c  │ pad│ pad│      ← an implementation detail, not a promise
+        └────┴────┴────┴────┴────┴────┴────┴────┘
+ packed struct (same fields)                 @bitSizeOf == 48, backed by a u48
+   bits: [0..8) a   [8..40) b   [40..48) c   no padding, @bitOffsetOf(Packed, "b") == 8</pre>
+<div class="table-wrap"><table class="table"><thead><tr><th></th><th>auto <code>struct</code></th><th><code>extern struct</code></th><th><code>packed struct</code></th></tr></thead><tbody><tr><td>Field order in memory</td><td>unspecified (may reorder)</td><td>declaration order</td><td>declaration order, from the LSB</td></tr><tr><td>Padding</td><td>compiler's choice</td><td>C ABI rules</td><td>none</td></tr><tr><td>Can cross an ABI (kernel, C, files, network)?</td><td><strong>no</strong></td><td><strong>yes</strong></td><td>yes, as its backing integer</td></tr><tr><td>Field types allowed</td><td>anything</td><td>C-compatible only</td><td>ints, bools, enums, packed structs…</td></tr><tr><td>Taking <code>&amp;field</code></td><td>normal pointer</td><td>normal pointer</td><td>may be a bit-pointer (<code>&amp;p.b</code> is <code>*align(8:8:6) u32</code>)</td></tr></tbody></table></div>
+<p>The kernel ABI structs in <code>std.os.linux</code> are all <code>extern</code>:</p>
+<figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p3_pointers.zig</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-zig">// examples/p3_pointers.zig
+@typeInfo(linux.io_uring_sqe).@"struct".layout == .@"extern"
+@sizeOf(linux.io_uring_sqe) == 64
+@sizeOf(linux.io_uring_cqe) == 16
+@offsetOf(linux.io_uring_sqe, "user_data") == 32
+@offsetOf(linux.io_uring_cqe, "res") == 8</code></pre>
+</figure>
+<p>Those numbers are the kernel's <code>struct io_uring_sqe</code> from <code>include/uapi/linux/io_uring.h</code>, byte for byte. When stage 01 prints <code>sq_off: head=0 tail=64 … array=576</code>, those offsets point into memory laid out by the kernel's C compiler. Only <code>extern</code> layout lets you match it.</p>
+<p><strong><code>packed struct(uN)</code> is a typed view of a flags word.</strong> <code>IORING_FEAT_*</code> and <code>IORING_SETUP_*</code> are bitmasks in a <code>u32</code>. You can work on them with <code>&amp;</code> and <code>|</code>, or give them names:</p>
+<figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p3_pointers.zig</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-zig">// examples/p3_pointers.zig
+const Features = packed struct(u32) {
+    single_mmap: bool,
+    nodrop: bool,
+    submit_stable: bool,
+    _rest: u29,
+};
+
+const raw: u32 = linux.IORING_FEAT_SINGLE_MMAP | linux.IORING_FEAT_NODROP;
+const f: Features = @bitCast(raw);
+// f.single_mmap and f.nodrop and !f.submit_stable</code></pre>
+</figure>
+<p>The <code>(u32)</code> pins the backing integer, so the compiler rejects the struct if the fields don't add up to 32 bits. Zig's own <code>std.os.linux.MAP</code> and the macOS <code>PROT</code> type are packed structs like this, which is why <code>std.posix.mmap</code> takes <code>.{ .READ = true, .WRITE = true }</code>.</p>
+</section>
+
+<section class="section section--concept" id="from-region-offset-to-a-typed-pointer">
+  <h2>From "region + offset" to a typed pointer</h2>
+<p>This is the move stage 02 is built on. The kernel gives you:</p>
+<ul><li>a <strong>region</strong>: bytes you <code>mmap</code>ed, as <code>[]align(page_size_min) u8</code>, and</li><li>an <strong>offsets table</strong>: <code>io_uring_params.sq_off</code> and <code>.cq_off</code>, with fields like <code>head</code>, <code>tail</code>, <code>ring_mask</code>, <code>array</code> and <code>cqes</code>, each a byte offset into the region.</li></ul>
+<p>Here's the technique on a made-up "mailbox" layout, so you still get to apply it to the real one yourself:</p>
+<figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p3_pointers.zig</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-zig">// examples/p3_pointers.zig
+/// A made-up shared-memory "mailbox": the producer tells us where things are
+/// with byte offsets, just like io_uring_params.sq_off/cq_off do.
+const MailboxOffsets = extern struct {
+    count: u32, // byte offset of a u32 counter
+    slots: u32, // byte offset of an array of u64 slots
+    nslots: u32,
+};
+
+test "byte offset -&gt; *u32 and -&gt; []u64" {
+    const R = region(4096);
+    const base: []align(std.heap.page_size_min) u8 = &amp;R.bytes;
+    const off: MailboxOffsets = .{ .count = 64, .slots = 128, .nslots = 8 };
+
+    // 1. Byte arithmetic happens on a [*]u8 (base.ptr) or via slicing.
+    // 2. @ptrCast changes the element type; @alignCast proves alignment.
+    const count: *u32 = @ptrCast(@alignCast(base.ptr + off.count));
+    const slots_many: [*]u64 = @ptrCast(@alignCast(base.ptr + off.slots));
+    const slots: []u64 = slots_many[0..off.nslots];
+
+    count.* = 3;
+    slots[2] = 0xfeed;
+    // ...and the test checks the bytes landed at exactly base+64 and base+128+16.
+}</code></pre>
+</figure>
+<pre class="diagram"> base.ptr  (page-aligned, from mmap)
+   │
+   ▼  +0                +64              +128
+   ┌──────────────────┬────────────────┬───────┬───────┬───────┬─────┐
+   │  …               │ count: u32     │ s[0]  │ s[1]  │ s[2]  │ …   │
+   └──────────────────┴────────────────┴───────┴───────┴───────┴─────┘
+                       ▲                ▲
+   base.ptr + 64 ──────┘                └── base.ptr + 128 ──▶ @ptrCast to [*]u64 ──▶ [0..nslots]
+   ([*]u8 arithmetic)     @ptrCast(@alignCast(…)) to *u32</pre>
+<p>Why each step:</p>
+<ol><li><strong><code>base.ptr + off.count</code></strong>: pointer arithmetic is defined on many-item pointers (<code>[*]T</code>), and <code>+ n</code> advances by <code>n</code> <em>elements</em>. With <code>[*]u8</code>, elements are bytes, which is exactly what kernel offsets are. (<code>&amp;base[off.count]</code> works too, with a bounds check.)</li><li><strong><code>@alignCast</code></strong>: <code>[*]u8</code> guarantees alignment 1. A <code>*u32</code> needs 4 and a <code>u64</code> slot needs 8. The base is page-aligned, but the compiler doesn't track that through <code>+ off.count</code> at runtime, so you assert it. If the kernel (or you) got an offset wrong, Debug builds panic with <code>incorrect alignment</code> <em>at the cast</em>, not three stages later.</li><li><strong><code>@ptrCast</code></strong>: changes the pointee type, with the target inferred from <code>const count: *u32</code>.</li><li><strong>Slicing a <code>[*]T</code></strong> gives you back bounds checks, because you supply the length (<code>nslots</code>). For io_uring the length comes from <code>sq_entries</code>/<code>cq_entries</code>.</li></ol>
+<p>The real thing works on a real mapping. This version runs on macOS with an anonymous map:</p>
+<figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p3_pointers.zig</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-zig">// examples/p3_pointers.zig
+const posix = std.posix;
+const len = std.heap.pageSize();
+const mem = try posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+defer posix.munmap(mem);
+
+// @TypeOf(mem) == []align(std.heap.page_size_min) u8
+const head: *u32 = @ptrCast(@alignCast(mem.ptr + 64));
+head.* = 42;</code></pre>
+</figure>
+<aside class="callout callout--insight"><p class="callout__title">Under the hood</p><p>Stage 02 wants <strong>MAP_SHARED</strong>, not MAP_PRIVATE. With a private mapping you get a copy-on-write snapshot: your writes to <code>tail</code> never reach the kernel, and the kernel's writes to <code>head</code> never reach you. Everything compiles, every pointer is "correct", and the ring stays silent. (The anonymous example above uses PRIVATE because nobody else is sharing it.)</p></aside>
+<h3>Sizes from offsets</h3>
+<p>Mapping length works the same way: "where the last thing starts + how big it is". Stage 02's <code>cqRingSize</code> is <code>cq_off.cqes + cq_entries * @sizeOf(Cqe)</code>. <code>@sizeOf</code> includes tail padding, so <code>N * @sizeOf(T)</code> is always the stride of a <code>[N]T</code> array. If you get this wrong, the last CQE lands past the end of your mapping: a <code>SIGSEGV</code>, or with <code>SINGLE_MMAP</code> and the smaller of the two sizes, a quiet out-of-bounds access.</p>
+</section>
+
+<section class="section section--concept" id="volatile-for-mmio-not-for-threads">
+  <h2><code>volatile</code>: for MMIO, not for threads</h2>
+<figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p3_pointers.zig</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-zig">// examples/p3_pointers.zig
+var reg: u32 = 0;
+const mmio: *volatile u32 = &amp;reg;
+mmio.* = 1; // not merged with the next store
+mmio.* = 2;</code></pre>
+</figure>
+<p>A <code>*volatile T</code> tells the compiler: <strong>every load and store through this pointer is an observable side effect</strong>. Don't drop them, merge them, duplicate them or invent extra ones, and keep them in program order relative to other volatile accesses. That's exactly what a memory-mapped device register needs. Writing an NVMe doorbell register twice <em>means</em> something, and reading a status register might clear it.</p>
+<p>What <code>volatile</code> does <strong>not</strong> do:</p>
+<ul><li>It doesn't make an access <strong>atomic</strong> (a volatile <code>u64</code> may tear on some targets).</li><li>It emits <strong>no CPU barrier</strong>. The hardware can still reorder it with other memory accesses, and on arm64 it does (see P4).</li><li>It creates <strong>no happens-before</strong> between threads (or between you and the kernel on another core).</li></ul>
+<p>The io_uring head and tail live in ordinary RAM shared with the kernel, which runs on <em>other CPUs</em>. That's a concurrency problem, not an MMIO problem, so the tool is <code>@atomicLoad(u32, sq.head, .acquire)</code> / <code>@atomicStore(u32, sq.tail, v, .release)</code>, as stage 03 specifies.</p>
+<aside class="callout callout--note"><p class="callout__title">Note</p><p>If you read liburing or kernel code you'll see <code>READ_ONCE</code>/<code>WRITE_ONCE</code>, which in C are built on <code>volatile</code>, plus explicit <code>smp_load_acquire</code>/<code>smp_store_release</code> barriers. The Linux kernel predates the C11 memory model and has its own. Zig gives you the C11-style model directly, so you use atomics with orderings instead of volatile plus fences. If you ever write a user-space NVMe driver (SPDK-style), the device BAR registers are where <code>volatile</code> belongs.</p></aside>
+</section>
+
+<section class="section section--task" id="try-it">
+  <h2>Try it</h2>
+<h3>Exercise 1: a checked <code>ptrAt</code></h3>
+<p>Write <code>fn ptrAt(comptime T: type, region: []u8, offset: usize) error{ OutOfBounds, Misaligned }!*T</code> that returns a typed pointer <code>offset</code> bytes into <code>region</code>. It should return an error, <em>not</em> panic, if <code>T</code> wouldn't fit or the address isn't aligned for <code>T</code>. (This is a reasonable helper for stage 02, if you want extra safety while you learn the layout.)</p>
+<div class="hint-stack"><details class="hint" data-tier="3"><summary>Answer</summary><div class="hint__body"><figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p3_exercises.zig</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-zig">// examples/p3_exercises.zig
+fn ptrAt(comptime T: type, region: []u8, offset: usize) error{ OutOfBounds, Misaligned }!*T {
+    if (offset &gt; region.len or region.len - offset &lt; @sizeOf(T)) return error.OutOfBounds;
+    const addr = @intFromPtr(region.ptr) + offset;
+    if (!std.mem.isAligned(addr, @alignOf(T))) return error.Misaligned;
+    return @ptrCast(@alignCast(region.ptr + offset));
+}</code></pre>
+</figure>
+<p>The bounds check is written as <code>region.len - offset &lt; @sizeOf(T)</code> <em>after</em> checking <code>offset &gt; region.len</code>, so it can't overflow. <code>offset + @sizeOf(T) &gt; region.len</code> would wrap for huge offsets. The tests check offsets 64 (ok), 66 (misaligned for <code>u32</code>), 254 (a <code>u32</code> doesn't fit) and 248 (a <code>u64</code> fits exactly).</p></div></details></div>
+<h3>Exercise 2: predict the layout</h3>
+<p>Without running anything, give <code>@offsetOf</code> for each field and <code>@sizeOf</code> for both structs. Then explain the difference.</p>
+<figure class="codeblock">
+  <figcaption class="codeblock__header"><span class="codeblock__file">examples/p3_exercises.zig</span>
+    <button type="button" class="copy-btn">Copy</button></figcaption>
+  <pre><code class="language-zig">// examples/p3_exercises.zig
+const Before = extern struct { flags: u8, user_data: u64, res: i32 };
+const After = extern struct { user_data: u64, res: i32, flags: u8 };</code></pre>
+</figure>
+<div class="hint-stack"><details class="hint" data-tier="3"><summary>Answer</summary><div class="hint__body"><ul><li><code>Before</code>: <code>flags</code> 0, <code>user_data</code> <strong>8</strong> (7 bytes of padding to reach 8-alignment), <code>res</code> 16, size <strong>24</strong> (4 bytes of tail padding to a multiple of 8).</li><li><code>After</code>: <code>user_data</code> 0, <code>res</code> 8, <code>flags</code> 12, size <strong>16</strong> (3 bytes of tail padding).</li></ul>
+<p>Ordering <code>extern</code> fields from largest to smallest alignment minimises padding. You can't do this to a kernel struct (the ABI fixes the order), but you can for your own <code>extern</code> structs. For an auto <code>struct</code>, the compiler is allowed to do it for you.</p></div></details></div>
+</section>
+
+<section class="section section--hints" id="pitfalls">
+  <h2>Pitfalls</h2>
+<aside class="callout callout--warning"><p class="callout__title">Gotcha</p><p><strong>Using an auto <code>struct</code> for an ABI.</strong> Its layout is unspecified, and the compiler <em>did</em> reorder <code>Auto</code> above (size 8, not 12). Anything shared with the kernel, C, a file or the network must be <code>extern</code> (or <code>packed</code>).</p></aside>
+<aside class="callout callout--warning"><p class="callout__title">Gotcha</p><p><strong>Pointer arithmetic on the wrong element type.</strong> <code>[*]u32 + 64</code> advances 256 bytes, not 64. Do offset arithmetic on <code>[*]u8</code> (bytes), and cast only at the end.</p></aside>
+<aside class="callout callout--warning"><p class="callout__title">Gotcha</p><p><strong><code>@ptrCast</code> without <code>@alignCast</code>.</strong> Going from bytes to a wider type won't compile without it (<code>@ptrCast increases pointer alignment</code>). Add <code>@alignCast</code> rather than lowering the target alignment with <code>*align(1) u32</code>, unless the data really is unaligned (network packets, file formats). Then <code>align(1)</code> or <code>std.mem.readInt</code> is the honest choice.</p></aside>
+<aside class="callout callout--warning"><p class="callout__title">Gotcha</p><p><strong>Indexing past what you mapped.</strong> A <code>[*]T</code> has no bounds. Slice it to the real length (<code>[0..sq_entries]</code>) as soon as you can, so Debug builds check your indices.</p></aside>
+<aside class="callout callout--warning"><p class="callout__title">Gotcha</p><p><strong>Reaching for <code>volatile</code> to "make the kernel see my write".</strong> It won't order your SQE writes before the tail store on arm64. Use <code>.release</code> on the store (P4).</p></aside>
+</section>
+
+<section class="section section--reading" id="further-reading">
+  <h2>Further reading</h2>
+<ul class="reading-list"><li>Zig Language Reference (0.16.0): <strong>Pointers</strong> (<em>volatile</em>, <em>Alignment</em>, <em>allowzero</em>, <em>Sentinel-Terminated Pointers</em>), <strong>Slices</strong>, <strong>extern struct</strong>, <strong>packed struct</strong>, <strong>@ptrCast</strong>, <strong>@alignCast</strong>, <strong>@intFromPtr</strong>, <strong>@ptrFromInt</strong>, <strong>@bitCast</strong>, <strong>@offsetOf</strong>, <strong>@bitOffsetOf</strong>, <strong>@sizeOf</strong>. <a href="https://ziglang.org/documentation/0.16.0/#Pointers" target="_blank" rel="noopener">https://ziglang.org/documentation/0.16.0/#Pointers</a></li><li><p>std source (local):</p>
+<ul><li><code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/posix.zig</code>: <code>mmap</code> (note <code>@ptrFromInt(rc)</code> → <code>[]align(page_size_min) u8</code>), <code>munmap</code></li><li><code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/os/linux.zig</code> and <code>std/os/linux/io_uring_sqe.zig</code>: <code>io_uring_sqe</code>, <code>io_uring_cqe</code>, <code>io_uring_params</code>, <code>io_sqring_offsets</code>, <code>io_cqring_offsets</code> as <code>extern struct</code>s</li><li><code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/heap.zig</code>: <code>page_size_min</code>, <code>page_size_max</code>, <code>pageSize()</code></li><li><code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/mem.zig</code>: <code>isAligned</code>, <code>alignForward</code>, <code>span</code>, <code>readInt</code></li></ul></li><li><code>man 7 io_uring</code> (the "Submission queue" / "Completion queue" layout) and <code>man 2 mmap</code> (<code>MAP_SHARED</code> vs <code>MAP_PRIVATE</code>, <code>MAP_POPULATE</code>).</li><li>Kernel UAPI header <code>include/uapi/linux/io_uring.h</code>: the C definitions Zig's <code>extern struct</code>s mirror.</li></ul>
+</section>
+
+        <div class="checkpoint-card">
+          <p class="checkpoint-card__label">Finished reading?</p>
+          <div class="checkpoint-card__actions">
+            <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark primer read</button>
+            <small>Marks this primer read on this device.</small>
+          </div>
+        </div>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Stage navigation">
+        <a class="stage-nav__link stage-nav__link--prev" href="p2-errors.html">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">P2 · Errors in depth</span>
+        </a>
+        <a class="stage-nav__link stage-nav__link--next" href="p4-atomics.html">
+          <span class="stage-nav__dir">Next →</span>
+          <span class="stage-nav__title">P4 · Atomics &amp; memory model</span>
+        </a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="../index.html">Course home</a></p>
+  </footer>
+</body>
+</html>

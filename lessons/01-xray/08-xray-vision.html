@@ -1,0 +1,947 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Stage 08 · X-Ray vision — Proxy Quest</title>
+  <link rel="stylesheet" href="../assets/style.css">
+  <script src="../assets/lesson.js" defer></script>
+</head>
+<body data-stage="01-xray/08">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="topbar__brand" href="../index.html">Proxy Quest</a>
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="../index.html#project-01-xray">Project 1 · X-Ray</a></li>
+          <li aria-current="page">Stage 08</li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Course stages">
+      <nav aria-label="Project 1 stages">
+        <p class="sidebar__title">Project 1 · X-Ray</p>
+        <ol class="stage-list">
+          <li class="stage-item" data-stage="01-xray/00"><a href="00-zig-catchup.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">00</span><span class="stage-name">Zig 0.16 catch-up</span></a></li>
+          <li class="stage-item" data-stage="01-xray/01"><a href="01-hello-ring-fd.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">01</span><span class="stage-name">Hello, ring fd</span></a></li>
+          <li class="stage-item" data-stage="01-xray/02"><a href="02-mapping-the-rings.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">02</span><span class="stage-name">Mapping the rings</span></a></li>
+          <li class="stage-item" data-stage="01-xray/03"><a href="03-first-light-nop.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">03</span><span class="stage-name">First light: NOP</span></a></li>
+          <li class="stage-item" data-stage="01-xray/04"><a href="04-batching-and-pressure.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">04</span><span class="stage-name">Batching &amp; pressure</span></a></li>
+          <li class="stage-item" data-stage="01-xray/05"><a href="05-real-io-files-nvme.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">05</span><span class="stage-name">Real I/O: files &amp; NVMe</span></a></li>
+          <li class="stage-item" data-stage="01-xray/06"><a href="06-echo-on-the-ring.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">06</span><span class="stage-name">Echo on the ring</span></a></li>
+          <li class="stage-item" data-stage="01-xray/07"><a href="07-first-reverse-proxy.html"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">07</span><span class="stage-name">The first reverse proxy</span></a></li>
+          <li class="stage-item is-current" data-stage="01-xray/08"><a href="08-xray-vision.html" aria-current="page"><span class="stage-marker" aria-hidden="true"></span><span class="stage-num">08</span><span class="stage-name">X-Ray vision</span></a></li>
+        </ol>
+      </nav>
+    </aside>
+
+    <main id="main" class="content">
+      <article class="lesson">
+
+        <header class="lesson-header">
+          <p class="stage-badge">Stage 08</p>
+          <h1>X-Ray vision</h1>
+          <p class="lead">You have a working proxy on a ring you built from scratch. Right now it's a black box, though: bytes go in, bytes come out, and in between there's a shared memory region full of counters you can't see. In this last stage you give the project its name. You'll make every SQE and CQE leave a trace, fold those traces into per-opcode latency histograms, read the ring's occupancy straight out of shared memory without a single syscall, and draw all of it live in the terminal while real traffic flows.</p>
+          <p class="lesson-meta"><span>Project 1 · X-Ray</span><span class="meta-time">2.5–3 h</span></p>
+          <ul class="chips">
+            <li class="chip">log2 histograms</li>
+            <li class="chip">percentiles from buckets</li>
+            <li class="chip">observer hooks</li>
+            <li class="chip">syscall-free ring sampling</li>
+            <li class="chip">TIMEOUT as a ticker</li>
+            <li class="chip">ANSI TUI</li>
+          </ul>
+        </header>
+
+        <nav class="toc" data-toc aria-label="On this page"></nav>
+
+        <section class="section section--concept" id="concept">
+          <h2>Concept</h2>
+          <p>At the end you'll look at your own numbers and they'll tell you true things about your code and about the kernel. You'll see an op that hops to a worker thread, an op that mostly measures how long a human takes to type, and an "error" counter that's mostly not errors.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Zig primer</p>
+            <p><a href="../primers/p8-packed-bits.html">Deep dive: Packed structs &amp; bit tricks, @clz for log2 histogram buckets</a></p>
+          </aside>
+
+          <h3>Where the measurements come from</h3>
+          <p>Back in stage 03 you wired a <code>ring.Observer</code> into two places, and they've been quietly waiting for this stage ever since:</p>
+
+          <pre class="diagram">   your code                       Ring                          kernel
+ ─────────────                ──────────────                ─────────────
+ getSqe() + prep*  ─────────▶ local sqe_tail++
+                              (invisible to the kernel)
+
+ submitAndWait()   ─────────▶ flushSq():
+                                for each new SQE:
+                                  observer.on_submit(sqe, t0)   ◀── t0 = nowNs()
+                                store-release sq.tail
+                              io_uring_enter ─────────────────▶ consume SQEs, run ops
+                                                                ...
+                                                                post CQE, bump cq.tail
+ peekCqe() / copyCqes() ◀──── load-acquire cq.tail
+ cqeSeen(cqe)      ─────────▶ observer.on_complete(cqe, t1)     ◀── t1 = nowNs()
+                              store-release cq.head
+
+ latency(op) = t1 − t0  =  [wait until enter] + [kernel time] + [CQE waiting to be reaped]</pre>
+
+          <p>So the latency we measure is <strong>publish to reap</strong>. That's the latency <em>your application</em> experiences, and it includes the time a finished CQE sat in the CQ while your loop was busy with something else. Here that's what we want. (In stage 05 <code>readBlocks</code> you measured the same thing by hand.)</p>
+
+          <p><code>nowNs()</code> is <code>clock_gettime(CLOCK_MONOTONIC)</code>. Zig's <code>std.os.linux.clock_gettime</code> calls it through the <strong>vDSO</strong> (<code>lib/std/os/linux.zig</code>, <code>vdso_clock_gettime</code>), a kernel-provided function mapped into your process, so a timestamp costs a few tens of nanoseconds and no syscall. Instrumentation that made syscalls would distort what it measures.</p>
+
+          <p><code>Stats</code> is the observer. On submit it remembers <code>(opcode, t0)</code> keyed by <code>user_data</code>, and on complete it looks that up, removes it, and records <code>t1 - t0</code> in that opcode's histogram:</p>
+
+          <pre class="diagram"> Stats
+ ┌──────────────────────────────────────────────────────────────────────────┐
+ │ pending: AutoHashMapUnmanaged(u64 user_data → { op, t0 })                 │
+ │   0x0000000000000001 → { ACCEPT,  1_204_551_002 }    encode(.accept, 0)   │
+ │   0x0000000000000003 → { RECV,    1_204_561_870 }    encode(.recv_client,0)│
+ │   0x0000000000000005 → { RECV,    1_204_561_901 }    encode(.recv_upstream,0)│
+ │                                                                          │
+ │ ops: [64]Histogram      indexed by @intFromEnum(opcode)                  │
+ │   [0] NOP  [11] TIMEOUT  [13] ACCEPT  [16] CONNECT  [19] CLOSE           │
+ │   [26] SEND  [27] RECV  [34] SHUTDOWN   ...                              │
+ │                                                                          │
+ │ inflight, max_inflight, submitted, completed, errors, untracked          │
+ └──────────────────────────────────────────────────────────────────────────┘</pre>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong><code>user_data</code> must be unique among in-flight ops.</strong> <code>pending</code> is keyed by <code>user_data</code>. If two ops in flight at the same time share one, the second <code>put</code> overwrites the first, and its completion lands as <code>untracked</code>. Your proxy's encoding is safe: each pipe has exactly one op in flight, and ACCEPT and the tick use different op codes. That's one more reason the stage 07 design pays off. The <code>proxied session</code> test checks <code>untracked == 0</code>.</p>
+          </aside>
+
+          <h3>Log-bucket histograms: constant memory, O(1) record</h3>
+          <p>You can't keep every latency sample (a busy proxy produces millions a second), and a mean hides everything interesting. A <strong>log2 histogram</strong> keeps one counter per power of two:</p>
+
+          <pre class="diagram"> bucket b      range of values (ns)              width       example
+ ────────────────────────────────────────────────────────────────────────────
+   0           0                                  1
+   1           1                                  1
+   2           2 ..          3                    2
+   3           4 ..          7                    4
+   4           8 ..         15                    8          10 ns
+   ...
+  10         512 ..      1,023                  512          1 µs NOP
+  11       1,024 ..      2,047                1,024
+  ...
+  16      32,768 ..     65,535               32,768          50 µs RECV
+  ...
+  20     524,288 ..  1,048,575              524,288          1 ms
+  21   1,048,576 ..  2,097,151            1,048,576          2 ms
+  ...
+  28  134,217,728 .. 268,435,455        134,217,728          250 ms tick
+  ...
+  64  2^63 .. 2^64 − 1                                       (the end of u64)
+
+  bucketOf(v)    = 64 − @clz(v)          (number of significant bits; 0 → 0)
+  bucketLower(b) = b == 0 ? 0 : 1 &lt;&lt; (b − 1)
+  bucketUpper(b) = b == 0 ? 0 : b == 64 ? maxInt(u64) : (1 &lt;&lt; b) − 1</pre>
+
+          <p>That's 65 buckets × 8 bytes = 520 bytes per opcode, the same size at 10 samples or 10 billion. Recording is one <code>@clz</code> (a single <code>CLZ</code> instruction on arm64, <code>LZCNT</code> on x86), one increment, and a few min/max updates. The price is <strong>resolution</strong>: you only know a value to within a factor of 2. That's fine for latencies, where "is it 50 µs or 5 ms?" is the question that matters. (HdrHistogram adds linear sub-buckets inside each power of two to get, say, 1% precision. Same idea, finer grid.)</p>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong><code>1 &lt;&lt; 64</code> doesn't exist.</strong> For <code>b == 64</code>, <code>(1 &lt;&lt; b) - 1</code> would need a 7-bit shift on a <code>u64</code>. Zig's shift amount for <code>u64</code> is a <code>u6</code> (0..63), so <code>@intCast</code> of 64 to <code>u6</code> is a safety-checked panic in Debug (and undefined behaviour in ReleaseFast). Special-case the last bucket and return <code>std.math.maxInt(u64)</code>. The test checks <code>bucketUpper(64)</code> with the hint <code>1 &lt;&lt; 64 overflows a u64</code>.</p>
+          </aside>
+
+          <h3>Percentiles from buckets</h3>
+          <p>To get the p-th percentile, find the <strong>rank</strong> (which sample, in sorted order) and walk the buckets until you've passed that many samples:</p>
+
+          <pre class="diagram"> rank = clamp( ceil(p / 100 × count), 1, count )
+
+ Example from the tests: 1000 samples of 1000 ns + 10 samples of 1 ms  (count = 1010)
+
+ bucket:     ...  9 │   10   │ 11 ... 19 │   20   │ 21 ...
+ count:           0 │  1000  │   0 ...0  │   10   │  0
+ running:         0 │  1000  │ 1000      │  1010  │
+                    ▲        ▲           ▲
+ p50  : rank  505 ──┘ lands in b10 → upper 1023                  → 1023
+ p99  : rank 1000 ───────────┘ still b10 (1000 ≥ 1000)            → 1023
+ p99.9: rank 1009 ──────────────────────────┘ b20 → upper 1,048,575
+                                    clamped to max = 1,000,000    → 1000000
+ p0   : rank = ceil(0) = 0 → clamped to 1 → b10                   → 1023</pre>
+
+          <p>Return <code>@min(bucketUpper(b), max)</code>. The upper bound is a guarantee ("p50 is at most 1023 ns"), and clamping to the true max stops the answer from being <em>worse</em> than any sample you actually saw. In the TUI that's why a histogram with all-identical samples shows the same number in all three columns.</p>
+
+          <aside class="callout callout--insight">
+            <p class="callout__title">Under the hood</p>
+            <p><strong>Under the hood: why every p50 in your TUI looks like 2^k − 1.</strong> Look at the real frame further down: <code>65.5us</code>, <code>131.1us</code>, <code>262.1us</code>, <code>8.2us</code>. Those are 65,535, 131,071, 262,143 and 8,191 ns, the upper bounds of buckets 16, 17, 18 and 13. Only <code>max</code> (and any percentile clamped to it) shows a "real" value. Once you've seen this you can't unsee it in other people's dashboards either. Any tool that buckets by powers of two (bpftrace's <code>hist()</code>, BCC's <code>biolatency</code>) has the same staircase.</p>
+          </aside>
+
+          <h3>Sampling the ring with zero syscalls</h3>
+          <p>The SQ and CQ heads and tails live in memory you mapped in stage 02 and share with the kernel. To find out how full the rings are, you just <strong>read</strong> them. No <code>io_uring_enter</code>, no <code>/proc</code>, no syscall at all:</p>
+
+          <div class="memory-strip" role="img" aria-label="Eight slots, slots 2 to 5 published but not yet consumed, head at slot 2, tail at slot 6">
+            <p class="memory-strip__label">sq ring · 8 slots</p>
+            <ol class="memory-strip__cells">
+              <li class="cell"><span class="cell__index">0</span><span class="cell__value">·</span></li>
+              <li class="cell"><span class="cell__index">1</span><span class="cell__value">·</span></li>
+              <li class="cell is-used"><span class="cell__index">2</span><span class="cell__value">sqe</span><span class="cell__mark cell__mark--head">head</span></li>
+              <li class="cell is-used"><span class="cell__index">3</span><span class="cell__value">sqe</span></li>
+              <li class="cell is-used"><span class="cell__index">4</span><span class="cell__value">sqe</span></li>
+              <li class="cell is-used"><span class="cell__index">5</span><span class="cell__value">sqe</span></li>
+              <li class="cell"><span class="cell__index">6</span><span class="cell__value">·</span><span class="cell__mark">tail</span></li>
+              <li class="cell"><span class="cell__index">7</span><span class="cell__value">·</span></li>
+            </ol>
+            <div class="memory-strip__legend"><span><i class="swatch swatch--used"></i> published, not yet consumed</span><span><i class="swatch"></i> free</span></div>
+          </div>
+          <p class="diagram-caption">The shared SQ ring, as <code>sample</code> sees it.</p>
+
+          <p>The kernel has consumed up to <code>head = 2</code>, and you've published up to <code>tail = 6</code>, so slots 2–5 are <strong>published but not yet consumed</strong>: <code>sq_pending = tail -% head = 4</code>. Any SQEs you've filled with <code>getSqe</code> but not yet flushed sit past <code>tail</code> in your <em>local</em> <code>sqe_tail</code>, and the kernel can't see them. <code>sample</code> must not count them either. The test checks that three un-flushed NOPs give <code>sq_pending == 0</code>.</p>
+
+          <p>The CQ works the same way with the roles swapped: the kernel bumps <code>cq.tail</code> and you bump <code>cq.head</code>, so <code>cq_ready = tail -% head</code>.</p>
+
+          <pre class="diagram"> RingSample field     source (all @atomicLoad(.acquire) of shared memory)
+ ──────────────────────────────────────────────────────────────────────────
+ sq_pending           ringUsed(*sq.head, *sq.tail)     ← shared tail, not sqe_tail
+ sq_entries           sq.entries                        (read once at init)
+ cq_ready             ringUsed(*cq.head, *cq.tail)
+ cq_entries           cq.entries
+ cq_overflow_flag     *sq.flags &amp; IORING_SQ_CQ_OVERFLOW != 0
+ cq_overflow          *cq.overflow                      (CQEs the kernel dropped)
+ sq_dropped           *sq.dropped                       (invalid SQEs skipped)</pre>
+
+          <p>Why <code>.acquire</code>? Another agent (the kernel) writes these words. Acquire loads give you a value at least as new as the last release store the kernel made, and they stop the compiler from caching or reordering the reads. You don't need a consistent snapshot of all seven, just honest individual reads. The test also checks that <code>ring.enter_calls</code> doesn't change across a <code>sample</code>.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p><strong>Why your live SQ bar is almost always empty.</strong> Without SQPOLL, the kernel consumes SQEs <em>inside</em> <code>io_uring_enter</code>: by the time <code>submitAndWait</code> returns, <code>sq.head</code> has caught up with <code>sq.tail</code>. The tick handler runs between enters, so it nearly always sees <code>0/256</code>. The bar isn't broken. It's telling you the submission model is synchronous. In Project 5 you'll turn on <strong>SQPOLL</strong>, where a kernel thread consumes the SQ on its own schedule, and that bar comes alive. The CQ bar fills when completions arrive faster than your loop reaps them.</p>
+          </aside>
+
+          <p>The kernel exposes the same numbers from its side. Find the ring fd of a running <code>xray</code> and read its <code>fdinfo</code>. Here's the echo server in the container, with its one ACCEPT armed:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line">/ # cat /proc/8/fdinfo/4</span>
+<span class="term-line">pos:	0</span>
+<span class="term-line">flags:	02000002</span>
+<span class="term-line">mnt_id:	15</span>
+<span class="term-line">ino:	105160</span>
+<span class="term-line">SqMask:	0xff</span>
+<span class="term-line">SqHead:	1</span>
+<span class="term-line">SqTail:	1</span>
+<span class="term-line">CachedSqHead:	1</span>
+<span class="term-line">CqMask:	0x1ff</span>
+<span class="term-line">CqHead:	0</span>
+<span class="term-line">CqTail:	0</span>
+<span class="term-line">CachedCqTail:	0</span></code></pre>
+          </div>
+
+          <p>That's the same words you're loading, printed by <code>io_uring/fdinfo.c</code>. But that's a <code>read(2)</code> on a procfs file, which is exactly the syscall <code>sample</code> avoids.</p>
+
+          <h3>A ticker made of io_uring: the TIMEOUT op</h3>
+          <p>The proxy's loop spends most of its life blocked in <code>submitAndWait(1)</code>. If nothing happens, nothing completes, and nothing gets a chance to redraw the screen. You could start a thread, but then the thread would read <code>Stats</code> while the loop writes it, and you'd need locks. Instead, let the ring wake itself up: <strong><code>IORING_OP_TIMEOUT</code></strong> is an op whose only job is to complete later.</p>
+
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr><th>field</th><th>value</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>opcode</code></td><td><code>.TIMEOUT</code></td></tr>
+                <tr><td><code>fd</code></td><td><code>-1</code></td></tr>
+                <tr><td><code>addr</code></td><td>pointer to a <code>linux.kernel_timespec { sec: i64, nsec: i64 }</code></td></tr>
+                <tr><td><code>len</code></td><td><code>1</code> (the number of timespecs; the kernel rejects anything else with <code>-EINVAL</code>)</td></tr>
+                <tr><td><code>off</code></td><td><code>count</code>: complete early, with <code>res = 0</code>, after this many other CQEs (0 = pure timer)</td></tr>
+                <tr><td><code>rw_flags</code></td><td><code>IORING_TIMEOUT_*</code> (0 = relative time, <code>ABS</code>, <code>BOOTTIME</code>, ...)</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>A pure timer completes with <strong><code>res = -ETIME</code></strong> (<code>-62</code>). That's "the time ran out", which for a ticker means success. The proxy's <code>tick</code> op re-arms the TIMEOUT on every completion, so one is always pending:</p>
+
+          <pre class="diagram"> t = 0      250ms       500ms       750ms
+ ─┬──────────┬───────────┬───────────┬──────▶
+  │ arm      │ CQE       │ CQE       │ CQE        res = -ETIME each time
+  │ TIMEOUT  │ ticks++   │ ticks++   │ ticks++
+  │          │ on_tick() │ on_tick() │ on_tick()  → renderFrame + flush
+  │          │ re-arm ───┘ re-arm ───┘ re-arm</pre>
+
+          <p><code>self.tick_ts</code> is a field of <code>Proxy</code> because the SQE holds a <em>pointer</em> to it. The kernel copies the timespec when it prepares the request (<code>io_timeout_prep</code> → <code>get_timespec64</code>), but the simple, always-correct rule is the one from stage 07: memory an SQE points at stays put until that op is done.</p>
+
+          <aside class="callout callout--note">
+            <p class="callout__title">Note</p>
+            <p><strong>Other ways to wake up periodically.</strong> <code>io_uring_enter</code> can take a timeout directly via <code>IORING_ENTER_EXT_ARG</code> (the <code>EXT_ARG</code> feature bit you checked in stage 01). Linux 6.4 added <code>IORING_TIMEOUT_MULTISHOT</code>, a TIMEOUT that keeps firing without re-arming. It's in the kernel's uapi header but not yet in Zig 0.16's <code>std.os.linux</code>. We use the plain re-armed TIMEOUT because it works everywhere, and because Project 2 builds timeouts, <em>linked</em> timeouts and cancellation on exactly this op.</p>
+          </aside>
+
+          <h3>Drawing the frame</h3>
+          <p><code>renderFrame</code> writes one full screen of ANSI text into a <code>std.Io.Writer</code>. It doesn't flush; the caller (<code>onTick</code> in <code>src/main.zig</code>) does. Here's the layout:</p>
+
+          <pre class="diagram"> line  content
+ ┌───┬─────────────────────────────────────────────────────────────────────────────┐
+ │ 1 │ ⟨home⟩⟨clear⟩⟨bold⟩ X-RAY ⟨reset⟩ {title}  up {fmtDuration(uptime)}⟨K⟩       │
+ │ 2 │  SQ [████······] {p}/{e}   CQ [██········] {r}/{e}   overflow {yes|no}⟨K⟩   │
+ │ 3 │  inflight {d} (max {d})  submitted {d}  completed {d}  errors {d}⟨K⟩        │
+ │ 4 │  sessions {a} active / {t} total  bytes {fmtBytes} in / {fmtBytes} out⟨K⟩   │
+ │ 5 │ ⟨K⟩                                                                          │
+ │ 6 │ ⟨bold⟩ op            count       p50       p99       max⟨reset⟩⟨K⟩          │
+ │ 7+│  {name:&lt;14}{count:&gt;10}{p50:&gt;10}{p99:&gt;10}{max:&gt;10}⟨K⟩   one per opcode with  │
+ │   │                                                         count &gt; 0, in order │
+ └───┴─────────────────────────────────────────────────────────────────────────────┘
+  ⟨home⟩ = tui.home "\x1b[H"   ⟨clear⟩ = tui.clear "\x1b[2J"   ⟨K⟩ = tui.clear_eol "\x1b[K"
+  every line ends ⟨K⟩ "\n"; bars are tui.bar(w, used, total, 20)</pre>
+
+          <p><code>tui.clear_eol</code> before each newline erases whatever an older, longer frame left on that row. With <code>clear</code> at the top it's belt-and-braces, but it's what lets you drop the full-screen clear later for flicker-free redraws (that's a stretch goal). <code>std.enums.tagName(linux.IORING_OP, op)</code> gives the opcode's name (<code>IORING_OP</code> is a non-exhaustive enum, so <code>@enumFromInt(i)</code> for any <code>i &lt; 64</code> is legal), and if it returns <code>null</code> you print <code>OP_&lt;n&gt;</code> instead.</p>
+
+          <aside class="callout callout--warning">
+            <p class="callout__title">Gotcha</p>
+            <p><strong><code>fmtDuration</code> returns a slice into the buffer you pass it.</strong> If you format p50, p99 and max with the <em>same</em> <code>[32]u8</code> buffer inside one <code>print</code>, all three arguments point at the same bytes, and you print the last value three times. Use one buffer per argument.</p>
+          </aside>
+        </section>
+
+        <section class="section section--goal" id="goal">
+          <h2>Goal</h2>
+          <p class="lead">Instrument the ring and watch it live:</p>
+          <ul>
+            <li><code>Histogram</code>: log2 buckets, <code>record</code>, <code>percentile</code>, <code>mean</code>, <code>merge</code>.</li>
+            <li><code>Stats</code>: an <code>Observer</code> that timestamps every SQE at publish and every CQE at reap, and keeps per-opcode histograms plus in-flight, submitted, completed, error and untracked counts.</li>
+            <li><code>sample</code>: SQ and CQ occupancy and overflow state from shared memory, with no syscalls.</li>
+            <li><code>renderFrame</code>: the TUI frame, byte for byte.</li>
+            <li><code>ops.prepTimeout</code>, and the proxy's <code>tick</code> op, which keeps a TIMEOUT armed and calls <code>on_tick</code> each time it fires.</li>
+          </ul>
+          <p>When it all passes, <code>xray proxy --xray</code> shows your proxy's insides at four frames a second. And Project 1 is done.</p>
+        </section>
+
+        <section class="section section--task" id="your-task">
+          <h2>Your task</h2>
+          <p>Files: <strong><code>src/ops.zig</code></strong>, <strong><code>src/xray.zig</code></strong>, <strong><code>src/proxy.zig</code></strong>. <code>Stats.init</code>/<code>deinit</code>, the types (<code>Histogram</code> fields, <code>Stats</code> fields, <code>Stats.Pending</code>, <code>RingSample</code>, <code>FrameInfo</code>, <code>max_ops = 64</code>) and all of <code>src/tui.zig</code> are pre-supplied.</p>
+
+          <ol class="task-list">
+            <li>
+              <p><strong><code>ops.prepTimeout</code></strong> (<code>src/ops.zig</code>)</p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/ops.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/ops.zig
+pub fn prepTimeout(sqe: *Sqe, ts: *const linux.kernel_timespec, count: u32, flags: u32, user_data: u64) void</code></pre>
+              </figure>
+              <p>Zero, then: opcode <code>.TIMEOUT</code>, <code>fd = -1</code>, <code>addr = @intFromPtr(ts)</code>, <code>len = 1</code>, <code>off = count</code>, <code>rw_flags = flags</code>, <code>user_data</code>. The test checks every field on a <code>0xAA</code>-filled SQE, then runs a real 10 ms timeout: <code>res == -62</code> (<code>-ETIME</code>), elapsed ≥ 9 ms.</p>
+            </li>
+
+            <li>
+              <p><strong><code>Histogram.bucketOf</code> / <code>bucketLower</code> / <code>bucketUpper</code></strong> (<code>src/xray.zig</code>)</p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/xray.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/xray.zig
+pub fn bucketOf(v: u64) u7          // 0 → 0, else 64 - @clz(v)
+pub fn bucketLower(b: u7) u64       // 0 → 0, else 1 &lt;&lt; (b-1)
+pub fn bucketUpper(b: u7) u64       // 0 → 0, 64 → maxInt(u64), else (1 &lt;&lt; b) - 1</code></pre>
+              </figure>
+              <p>Checked: 0→0, 1→1, 2→2, 3→2, 4→3, 1000→10, 1023→10, 1024→11, 1e6→20, max→64; <code>bucketLower(11) == 1024</code>; <code>bucketUpper(10) == 1023</code>; <code>bucketUpper(64) == maxInt(u64)</code>.</p>
+            </li>
+
+            <li>
+              <p><strong><code>Histogram.record</code> / <code>mean</code> / <code>merge</code></strong></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/xray.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/xray.zig
+pub fn record(self: *Histogram, v: u64) void
+pub fn mean(self: *const Histogram) u64
+pub fn merge(self: *Histogram, other: *const Histogram) void</code></pre>
+              </figure>
+              <p><code>record</code> bumps the bucket and updates <code>count</code>, <code>sum</code> (wrapping <code>+%=</code>), <code>min</code> and <code>max</code>. <code>mean</code> is <code>sum / count</code>, or 0 when empty. <code>merge</code> adds bucket by bucket, adds <code>count</code> and <code>sum</code>, and takes min of mins and max of maxes. Checked: {10,20,30,0,40} gives count 5, sum 100, min 0, max 40, mean 20, <code>buckets[0] == 1</code>, <code>buckets[4] == 1</code>.</p>
+            </li>
+
+            <li>
+              <p><strong><code>Histogram.percentile</code></strong></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/xray.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/xray.zig
+pub fn percentile(self: *const Histogram, p: f64) u64</code></pre>
+              </figure>
+              <p>Empty → 0. Otherwise <code>rank = clamp(ceil(p/100 * count), 1, count)</code>, walk the buckets accumulating counts, and return <code>@min(bucketUpper(b), max)</code> for the first bucket where the running total ≥ rank. Checked with the worked example above: p50 = p99 = 1023, p99.9 = p100 = 1000000, p0 = 1023.</p>
+            </li>
+
+            <li>
+              <p><strong><code>Stats.onSubmit</code> / <code>onComplete</code> / <code>histogram</code> / <code>observer</code></strong></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/xray.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/xray.zig
+pub fn onSubmit(self: *Stats, sqe: *const Sqe, now_ns: u64) void
+pub fn onComplete(self: *Stats, cqe: *const Cqe, now_ns: u64) void
+pub fn histogram(self: *const Stats, op: linux.IORING_OP) *const Histogram
+pub fn observer(self: *Stats) ring.Observer</code></pre>
+              </figure>
+              <ul>
+                <li><code>onSubmit</code>: <code>submitted += 1</code>, <code>inflight += 1</code>, update <code>max_inflight</code>. If <code>@intFromEnum(sqe.opcode) &gt;= max_ops</code>, do <code>untracked += 1</code> and return. Otherwise <code>pending.put(gpa, user_data, .{ .op, .t0 = now_ns })</code>, and on OOM do <code>untracked += 1</code>. (Don't crash an observer over a stats entry.)</li>
+                <li><code>onComplete</code>: <code>completed += 1</code>, <code>inflight -|= 1</code> (saturating), and <code>errors += 1</code> if <code>res &lt; 0</code>. Then <code>fetchRemove(user_data)</code>: if it's missing, <code>untracked += 1</code>; otherwise record <code>now_ns - t0</code> (use <code>-|</code> to be safe) in <code>ops[@intFromEnum(op)]</code>.</li>
+                <li><code>histogram(op)</code>: <code>&amp;self.ops[@intFromEnum(op)]</code>.</li>
+                <li><code>observer()</code>: an <code>Observer{ .ctx = self, .on_submit = ..., .on_complete = ... }</code> whose two functions cast <code>ctx</code> back to <code>*Stats</code> and forward.</li>
+                <li>Checked: 10 NOPs via <code>cqeSeen</code> and 5 via <code>copyCqes</code> give NOP count 15, <code>inflight</code> 10 → 0, <code>max_inflight</code> 10, an empty <code>pending</code>, <code>untracked</code> 0. A READ with <code>t0 = 1000</code> completed at 1500 with <code>res = -9</code> gives <code>errors</code> 1 and latency 500. A stray CQE gives <code>untracked</code> 1 and <code>inflight</code> stays at 0.</li>
+              </ul>
+            </li>
+
+            <li>
+              <p><strong><code>xray.sample</code></strong></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/xray.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/xray.zig
+pub fn sample(ring: *const Ring) RingSample</code></pre>
+              </figure>
+              <p>Only <code>@atomicLoad(u32, ptr, .acquire)</code> on the shared words, as in the table above. No syscalls. Checked: 3 unflushed NOPs → <code>sq_pending == 0</code>; after <code>flushSq</code> → 3; after <code>submitAndWait(3)</code> → <code>sq_pending == 0</code>, <code>cq_ready == 3</code>; after <code>cqAdvance(3)</code> → 0. <code>enter_calls</code> is unchanged. An overflowed 4-entry ring shows <code>cq_ready == 8</code> and the flag set.</p>
+            </li>
+
+            <li>
+              <p><strong><code>xray.renderFrame</code></strong></p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">src/xray.zig</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-zig">// src/xray.zig
+pub fn renderFrame(w: *std.Io.Writer, stats: *const Stats, s: RingSample, info: FrameInfo) std.Io.Writer.Error!void</code></pre>
+              </figure>
+              <p>Exactly the layout above. The test builds a frame (NOP 1000×800 ns; RECV 4×50 µs + 1×2 ms; inflight 5, max 9, submitted 1010, completed 1005, errors 1; sample 3/64 and 1/128; title <code>test</code>, uptime 1.5 s, sessions 2/17, bytes 1536/512) and expects these exact pieces:</p>
+              <figure class="codeblock">
+                <figcaption class="codeblock__header"><span class="codeblock__file">text</span>
+                  <button type="button" class="copy-btn">Copy</button></figcaption>
+                <pre><code class="language-text">// expected substrings (tests/stage08.zig)
+" X-RAY \x1b[0m test  up 1.50s\x1b[K\n"
+"] 3/64   CQ ["
+"] 1/128   overflow no\x1b[K\n"
+" inflight 5 (max 9)  submitted 1010  completed 1005  errors 1\x1b[K\n"
+" sessions 2 active / 17 total  bytes 1.5KiB in / 512B out\x1b[K\n"
+"\x1b[1m op                 count       p50       p99       max\x1b[0m\x1b[K\n"
+" NOP                 1000     800ns     800ns     800ns\x1b[K\n"
+" RECV                   5    65.5us    2.00ms    2.00ms\x1b[K\n"</code></pre>
+              </figure>
+              <p>The frame must start with <code>home ++ clear</code>, have exactly 8 lines, each ending in <code>clear_eol</code>, no ACCEPT row (count 0), and NOP before RECV. With <code>cq_overflow_flag</code> set it shows <code>] 8/8   overflow yes</code>.</p>
+            </li>
+
+            <li>
+              <p><strong>The <code>tick</code> op</strong> (<code>src/proxy.zig</code>, in <code>run</code> and <code>handle</code>)</p>
+              <ul>
+                <li>In <code>run</code>: if <code>limits.tick_ns &gt; 0</code>, set <code>self.tick_ts = .{ .sec = tick_ns / ns_per_s, .nsec = tick_ns % ns_per_s }</code> and arm a TIMEOUT with <code>user_data = encode(.tick, 0)</code>.</li>
+                <li>In <code>handle</code>, on <code>.tick</code>: <code>ticks += 1</code>, call <code>limits.on_tick(limits.tick_ctx, self)</code> if it's set, and re-arm if <code>tick_ns &gt; 0</code>. It isn't a session op, so <code>inflight</code> is untouched.</li>
+                <li>Checked: a 20 ms tick while a client idles 200 ms gives <code>ticks &gt;= 4</code>, with <code>on_tick</code> called exactly <code>ticks</code> times.</li>
+              </ul>
+            </li>
+          </ol>
+
+          <p>The integration test, <code>a proxied session, seen through the X-ray</code>, runs your stage 07 proxy with <code>Stats</code> attached and expects: ACCEPT ≥ 1, CONNECT 1, RECV ≥ 2, SEND ≥ 2, SHUTDOWN 2, CLOSE 2, <code>inflight == 1</code> afterwards (only the re-armed ACCEPT), <code>untracked == 0</code>, <code>max_inflight ≥ 3</code>, and a frame containing <code> CONNECT </code> and <code> SHUTDOWN </code>.</p>
+        </section>
+
+        <section class="section section--hints" id="hints">
+          <h2>Hints</h2>
+          <p>Try each function on your own first. Each tier gives away more than the last.</p>
+
+          <h3>bucketOf / bucketUpper</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: bucketOf / bucketUpper</summary>
+              <div class="hint__body">
+                <p>"How many bits does it take to write <code>v</code>?" is the bucket number. Zig has a builtin that counts the zero bits <em>above</em> the highest set bit. What is <code>@clz(0)</code> for a <code>u64</code>?</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: bucketOf / bucketUpper</summary>
+              <div class="hint__body">
+                <p><code>@clz(v)</code> on a <code>u64</code> returns a <code>u7</code> in 0..64, and <code>@clz(0) == 64</code>, so <code>64 - @clz(v)</code> already maps 0 to bucket 0 with no special case. For the bounds, build the <code>1</code> as a <code>u64</code> (<code>@as(u64, 1)</code>) and <code>@intCast</code> the shift amount to the <code>u6</code> the shift expects. That cast is exactly where <code>b == 64</code> would trap, so return <code>maxInt(u64)</code> before you get there.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: bucketOf / bucketUpper</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/xray.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/xray.zig (inside Histogram)
+pub fn bucketOf(v: u64) u7 {
+    return @intCast(64 - @as(u7, @clz(v)));
+}
+pub fn bucketUpper(b: u7) u64 {
+    if (b == 0) return 0;
+    if (b == 64) return /* ? */;
+    return (@as(u64, 1) &lt;&lt; @intCast(b)) - 1;
+}
+// bucketLower: same shape, shift by (b - 1), no special case needed for 64</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>percentile</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: percentile</summary>
+              <div class="hint__body">
+                <p>There are three steps: compute a rank, walk a running total, clamp the answer. Each one has an off-by-one waiting for you, and the test has a case for each.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: percentile</summary>
+              <div class="hint__body">
+                <ul>
+                  <li><code>const exact = p / 100.0 * @as(f64, @floatFromInt(self.count));</code></li>
+                  <li><code>var rank: u64 = @intFromFloat(@ceil(exact));</code> then <code>rank = std.math.clamp(rank, 1, self.count);</code>. The <code>1</code> handles p0, and <code>count</code> handles float fuzz at p100.</li>
+                  <li><code>for (self.buckets, 0..) |n, b|</code>: <code>acc += n</code>, and <code>if (acc &gt;= rank)</code> return <code>@min(bucketUpper(@intCast(b)), self.max)</code>.</li>
+                  <li>After the loop, <code>return self.max</code> (unreachable in practice, but the function needs a value).</li>
+                </ul>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: percentile</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/xray.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/xray.zig (inside Histogram)
+pub fn percentile(self: *const Histogram, p: f64) u64 {
+    if (self.count == 0) return 0;
+    const exact = p / 100.0 * @as(f64, @floatFromInt(self.count));
+    var rank: u64 = @intFromFloat(@ceil(exact));
+    rank = std.math.clamp(rank, /* lo */, /* hi */);
+    var acc: u64 = 0;
+    for (self.buckets, 0..) |n, b| {
+        acc += n;
+        if (acc &gt;= rank) return /* bucket upper bound, clamped */;
+    }
+    return self.max;
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>Stats.onSubmit / onComplete</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: Stats.onSubmit / onComplete</summary>
+              <div class="hint__body">
+                <p>The tricky parts aren't the counters. They're the two "can't happen" cases: an opcode too big for the array, and a completion nobody submitted. An observer must never panic, so count them and move on.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: Stats.onSubmit / onComplete</summary>
+              <div class="hint__body">
+                <ul>
+                  <li><code>pending</code> is unmanaged, so pass the allocator: <code>self.pending.put(self.gpa, key, value)</code>, wrapped in <code>catch { self.untracked += 1; }</code>.</li>
+                  <li><code>self.inflight -|= 1</code> is Zig's saturating subtraction. A stray CQE can't wrap it to 4 billion.</li>
+                  <li><code>self.pending.fetchRemove(cqe.user_data)</code> returns <code>?KV</code>. Use <code>orelse { untracked += 1; return; }</code>, then <code>kv.value.op</code> and <code>kv.value.t0</code>.</li>
+                  <li>Count <code>errors</code> <strong>before</strong> the lookup. A stray CQE with <code>res &lt; 0</code> is still an error.</li>
+                </ul>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: Stats.onSubmit / onComplete</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/xray.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/xray.zig (inside Stats)
+pub fn onComplete(self: *Stats, cqe: *const Cqe, now_ns: u64) void {
+    self.completed += 1;
+    self.inflight -|= 1;
+    if (cqe.res &lt; 0) self.errors += 1;
+    const kv = self.pending.fetchRemove(cqe.user_data) orelse {
+        self.untracked += 1;
+        return;
+    };
+    self.ops[@intFromEnum(kv.value.op)].record(/* now − t0, saturating */);
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>Stats.observer</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: Stats.observer</summary>
+              <div class="hint__body">
+                <p><code>Observer</code> is a hand-rolled interface: a type-erased <code>ctx</code> pointer plus two function pointers, the same shape as <code>std.mem.Allocator</code> and <code>std.Io</code>. You need two tiny "thunk" functions with exactly the <code>Observer</code> signatures.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: Stats.observer</summary>
+              <div class="hint__body">
+                <p>Write <code>fn submitThunk(ctx: *anyopaque, sqe: *const Sqe, now_ns: u64) void</code> and a matching <code>completeThunk</code>. Inside, recover the real type with <code>const self: *Stats = @ptrCast(@alignCast(ctx));</code> and forward. <code>observer()</code> returns <code>.{ .ctx = self, .on_submit = submitThunk, .on_complete = completeThunk }</code>. Because <code>ctx</code> is a pointer to <em>this</em> <code>Stats</code>, the <code>Stats</code> must not move after you attach it (<code>ring.observer = stats.observer();</code>), the same rule as the Proxy.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: Stats.observer</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/xray.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/xray.zig (inside Stats)
+pub fn observer(self: *Stats) ring_mod.Observer {
+    return .{ .ctx = self, .on_submit = submitThunk, .on_complete = completeThunk };
+}
+fn submitThunk(ctx: *anyopaque, sqe: *const Sqe, now_ns: u64) void {
+    const self: *Stats = @ptrCast(@alignCast(ctx));
+    self.onSubmit(sqe, now_ns);
+}
+// completeThunk: same, with *const Cqe and onComplete</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>sample</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: sample</summary>
+              <div class="hint__body">
+                <p>Every pointer you need is already in <code>ring.sq</code> and <code>ring.cq</code> from stage 02, and you wrote the wrap-safe subtraction in stage 03. Which SQ tail does the kernel see?</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: sample</summary>
+              <div class="hint__body">
+                <p>Load <code>sq.head</code>, <code>sq.tail</code>, <code>cq.head</code>, <code>cq.tail</code>, <code>sq.flags</code>, <code>cq.overflow</code>, <code>sq.dropped</code>, each with <code>@atomicLoad(u32, ptr, .acquire)</code>. Use <code>ring_mod.ringUsed(head, tail)</code> for both occupancies. Never use <code>ring.sq.sqe_tail</code>: that's your private counter, and it makes the <code>sq_pending before flush</code> check fail.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: sample</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/xray.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/xray.zig
+pub fn sample(ring: *const Ring) RingSample {
+    const sq_head = @atomicLoad(u32, ring.sq.head, .acquire);
+    const sq_tail = @atomicLoad(u32, ring.sq.tail, .acquire);
+    // cq_head, cq_tail likewise
+    return .{
+        .sq_pending = ring_mod.ringUsed(sq_head, sq_tail),
+        .sq_entries = ring.sq.entries,
+        // .cq_ready, .cq_entries
+        .cq_overflow_flag = @atomicLoad(u32, ring.sq.flags, .acquire) &amp; linux.IORING_SQ_CQ_OVERFLOW != 0,
+        // .cq_overflow, .sq_dropped
+    };
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>renderFrame</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: renderFrame</summary>
+              <div class="hint__body">
+                <p>This is formatting and nothing else. Build <code>const eol = tui.clear_eol ++ "\n";</code> once at comptime and glue it onto every format string. When a line fails the test, the output shows the escapes as <code>\x1b[...</code>, so compare it with the expected string character by character.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: renderFrame</summary>
+              <div class="hint__body">
+                <ul>
+                  <li>Line 1: <code>writeAll(tui.home ++ tui.clear ++ tui.bold ++ " X-RAY " ++ tui.reset)</code>, then <code>print(" {s}  up {s}" ++ eol, ...)</code> with <code>tui.fmtDuration(&amp;buf, uptime)</code>.</li>
+                  <li>Line 2: <code>" SQ "</code>, <code>tui.bar(w, sq_pending, sq_entries, 20)</code>, <code>" {d}/{d}   CQ "</code>, the second bar, then <code>" {d}/{d}   overflow {s}" ++ eol</code>.</li>
+                  <li>Lines 3–5: one <code>print</code> each (line 5 is just <code>eol</code>).</li>
+                  <li>Line 6: <code>print(tui.bold ++ " {s:&lt;14}{s:&gt;10}{s:&gt;10}{s:&gt;10}{s:&gt;10}" ++ tui.reset ++ eol, .{ "op", "count", "p50", "p99", "max" })</code>.</li>
+                  <li>Rows: <code>for (&amp;stats.ops, 0..) |*h, i|</code>, skip <code>count == 0</code>, name via <code>std.enums.tagName(linux.IORING_OP, @enumFromInt(i)) orelse</code> <code>&lt;"OP_{d}" into a small buffer&gt;</code>. Use <strong>separate</strong> buffers for each <code>fmtDuration</code> in the same <code>print</code>.</li>
+                </ul>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: renderFrame</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/xray.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/xray.zig (the per-opcode rows)
+for (&amp;stats.ops, 0..) |*h, i| {
+    if (h.count == 0) continue;
+    const op: linux.IORING_OP = @enumFromInt(i);
+    var nb: [16]u8 = undefined;
+    const name = std.enums.tagName(linux.IORING_OP, op) orelse
+        (std.fmt.bufPrint(&amp;nb, "OP_{d}", .{i}) catch "?");
+    var b_p50: [32]u8 = undefined;
+    var b_p99: [32]u8 = undefined;
+    var b_max: [32]u8 = undefined;
+    try w.print(" {s:&lt;14}{d:&gt;10}{s:&gt;10}{s:&gt;10}{s:&gt;10}" ++ eol, .{
+        name, h.count,
+        tui.fmtDuration(&amp;b_p50, h.percentile(50)),
+        /* p99 */, /* max */
+    });
+}</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+
+          <h3>the tick op</h3>
+          <div class="hint-stack">
+            <details class="hint" data-tier="1">
+              <summary>Hint 1 — Nudge: the tick op</summary>
+              <div class="hint__body">
+                <p>Three places: set the timespec and arm the timer in <code>run</code>, react to it in <code>handle</code>, and write an <code>armTick()</code> helper that both of them call. Which test fails if you forget to re-arm?</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="2">
+              <summary>Hint 2 — Approach: the tick op</summary>
+              <div class="hint__body">
+                <p><code>kernel_timespec</code> fields are <code>i64</code>, so <code>@intCast</code> the quotient and remainder of <code>tick_ns</code> by <code>std.time.ns_per_s</code>. <code>armTick()</code> is <code>getSqeAuto</code> + <code>ops.prepTimeout(sqe, &amp;self.tick_ts, 0, 0, encode(.tick, 0))</code>. In <code>handle</code>, put <code>.tick</code> next to <code>.accept</code> in the top-level switch, before the session-op code, so it never touches <code>inflight</code> or indexes <code>sessions</code>.</p>
+              </div>
+            </details>
+            <details class="hint" data-tier="3">
+              <summary>Hint 3 — Near-solution: the tick op</summary>
+              <div class="hint__body">
+                <figure class="codeblock">
+                  <figcaption class="codeblock__header"><span class="codeblock__file">src/proxy.zig</span>
+                    <button type="button" class="copy-btn">Copy</button></figcaption>
+                  <pre><code class="language-zig">// src/proxy.zig (handle's top-level switch)
+.tick =&gt; {
+    self.ticks += 1;
+    if (limits.on_tick) |f| f(limits.tick_ctx, self);
+    if (limits.tick_ns &gt; 0) try self.armTick();
+    return;
+},</code></pre>
+                </figure>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section section--checkpoint" id="checkpoint">
+          <h2>Checkpoint</h2>
+
+          <p><strong>Before you start:</strong></p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line">── stage 08 — X-Ray vision ──</span>
+<span class="term-line term-fail">  ✗ bucketOf / bucketLower / bucketUpper</span>
+<span class="term-line term-dim">      TODO(stage 08): Histogram.bucketOf: 64 - @clz(v)</span>
+<span class="term-line term-dim">      This function is still a stub. Implement it (see the lesson and STAGES.md), then re-run.</span></code></pre>
+          </div>
+
+          <p><strong>And here's a real mistake:</strong> forgetting the <code>@min(…, max)</code> clamp in <code>percentile</code>. It fails two tests. The renderFrame failure is the more instructive one, because the NOP row reads <code>1.0us</code> (the bucket bound 1023 ns) instead of <code>800ns</code>:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line term-fail">  ✗ percentiles are bucket upper bounds, clamped to max</span>
+<span class="term-line term-dim">      p99.9: expected 1000000, got 1048575</span>
+<span class="term-line term-dim">      hint: rank 1009 lands in bucket 20 = [524288, 1048575]; clamp to max = 1000000</span>
+<span class="term-line term-dim">   ⋮</span>
+<span class="term-line term-fail">  ✗ renderFrame draws the documented layout</span>
+<span class="term-line term-dim">      NOP row: expected output to contain " NOP                 1000     800ns     800ns     800ns\x1b[K\n"</span>
+<span class="term-line term-dim">        output was: "… NOP                 1000     1.0us     1.0us     800ns\x1b[K\n RECV                   5    65.5us    2.10ms    2.00ms\x1b[K\n"</span>
+<span class="term-line term-dim">      hint: percentile() is clamped to max, so all three are 800ns</span></code></pre>
+          </div>
+
+          <p><strong>When everything works:</strong> the full run, the last one of Project 1 (stages 00–06 trimmed):</p>
+
+          <div class="checkpoint-card">
+            <p class="checkpoint-card__label">Run the checkpoint</p>
+            <div class="checkpoint-card__command"><span class="term-prompt">$</span>./quest test 08</div>
+            <div class="checkpoint-card__passing">
+              <p>Passing looks like:</p>
+              <div class="terminal" role="region" aria-label="Example terminal output">
+                <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+                <pre><code><span class="term-line">Proxy Quest · 01-xray · stages 00..08 · docker (aarch64-linux-musl)</span>
+
+<span class="term-line">building test binaries...</span>
+
+<span class="term-line">   ⋮  (stages 00–06)</span>
+
+<span class="term-line">── stage 07 — The first reverse proxy ──</span>
+<span class="term-line term-pass">  ✓ user_data encoding and CONNECT / SHUTDOWN fields</span>
+<span class="term-line term-pass">  ✓ bytes flow client -&gt; upstream -&gt; client</span>
+<span class="term-line term-pass">  ✓ half-close is forwarded in both directions</span>
+<span class="term-line term-pass">  ✓ 1 MiB each way with backpressure</span>
+<span class="term-line term-pass">  ✓ 4 concurrent sessions</span>
+<span class="term-line term-pass">  ✓ upstream refuses: the client gets EOF and the session is cleaned up</span>
+<span class="term-line term-pass">  ✓ a client reset mid-stream does not kill the proxy (no SIGPIPE)</span>
+
+<span class="term-line term-dim">  7 passed, 0 skipped, 0 failed</span>
+
+<span class="term-line">── stage 08 — X-Ray vision ──</span>
+<span class="term-line term-pass">  ✓ bucketOf / bucketLower / bucketUpper</span>
+<span class="term-line term-pass">  ✓ record tracks count, sum, min, max, mean</span>
+<span class="term-line term-pass">  ✓ percentiles are bucket upper bounds, clamped to max</span>
+<span class="term-line term-pass">  ✓ merge adds two histograms</span>
+<span class="term-line term-pass">  ✓ prepTimeout fields, and a TIMEOUT fires with -ETIME</span>
+<span class="term-line term-pass">  ✓ Stats observes every NOP (cqeSeen and copyCqes)</span>
+<span class="term-line term-pass">  ✓ Stats: errors and unknown completions</span>
+<span class="term-line term-pass">  ✓ sample reads ring occupancy without syscalls</span>
+<span class="term-line term-pass">  ✓ sample sees a CQ overflow</span>
+<span class="term-line term-pass">  ✓ renderFrame draws the documented layout</span>
+<span class="term-line term-pass">  ✓ renderFrame shows an overflow</span>
+<span class="term-line term-pass">  ✓ a proxied session, seen through the X-ray</span>
+<span class="term-line term-pass">  ✓ the tick TIMEOUT fires while the proxy is idle</span>
+
+<span class="term-line term-dim">  13 passed, 0 skipped, 0 failed</span>
+
+<span class="term-line">Summary</span>
+<span class="term-line term-pass">  ✓ stage 00 — Zig 0.16 catch-up</span>
+<span class="term-line term-pass">  ✓ stage 01 — Hello, ring fd</span>
+<span class="term-line term-pass">  ✓ stage 02 — Mapping the rings</span>
+<span class="term-line term-pass">  ✓ stage 03 — First light: NOP</span>
+<span class="term-line term-pass">  ✓ stage 04 — Batching &amp; pressure</span>
+<span class="term-line term-pass">  ✓ stage 05 — Real I/O: files &amp; NVMe</span>
+<span class="term-line term-pass">  ✓ stage 06 — Echo on the ring</span>
+<span class="term-line term-pass">  ✓ stage 07 — The first reverse proxy</span>
+<span class="term-line term-pass">  ✓ stage 08 — X-Ray vision</span>
+
+<span class="term-line">All stages pass. X-Ray complete! Try: ./quest run -- proxy --listen :8080 --upstream 127.0.0.1:9000 --xray</span></code></pre>
+              </div>
+            </div>
+            <div class="checkpoint-card__actions">
+              <button type="button" class="btn btn--primary" data-mark-complete aria-pressed="false">Mark stage complete</button>
+              <small>Marks this stage done on this device.</small>
+            </div>
+          </div>
+
+          <h3>Watch it live</h3>
+          <p>Start the echo server and the proxy with <code>--xray</code> in one container. Every 250 ms the tick fires and the frame redraws:</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"><span class="term-prompt">$</span><span class="term-cmd">./quest shell</span></span>
+<span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd">xray echo --listen :9000 &amp;</span></span>
+<span class="term-line"><span class="term-prompt">/work #</span><span class="term-cmd">xray proxy --listen :8080 --upstream 127.0.0.1:9000 --xray</span></span></code></pre>
+          </div>
+
+          <p>Then send it some traffic: <code>nc</code> from the container, <code>curl --http0.9 http://localhost:8080/</code> from the Mac, and finally a bulk transfer, <code>(head -c 50000000 /dev/zero; sleep 3) | nc 127.0.0.1 8080 &gt; /dev/null</code>. Here's a real frame captured mid-transfer (colors stripped; the bars are green <code>█</code> on dim <code>·</code>):</p>
+
+          <div class="terminal" role="region" aria-label="Example terminal output">
+            <div class="terminal__bar"><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__dot"></span><span class="terminal__title">zsh</span></div>
+            <pre><code><span class="term-line"> X-RAY  0.0.0.0:8080 -&gt; 127.0.0.1:9000  up 41.02s</span>
+<span class="term-line"> SQ [····················] 0/256   CQ [····················] 0/512   overflow no</span>
+<span class="term-line"> inflight 3 (max 4)  submitted 18379  completed 18376  errors 163</span>
+<span class="term-line"> sessions 1 active / 8 total  bytes 47.68MiB in / 47.68MiB out</span>
+
+<span class="term-line"> op                 count       p50       p99       max</span>
+<span class="term-line"> TIMEOUT              162  265.31ms  265.31ms  265.31ms</span>
+<span class="term-line"> ACCEPT                 8     1.07s    20.66s    20.66s</span>
+<span class="term-line"> CONNECT                8   131.1us   388.4us   388.4us</span>
+<span class="term-line"> CLOSE                 14    16.4us    30.2us    30.2us</span>
+<span class="term-line"> SEND                9078     8.2us   131.1us   831.0us</span>
+<span class="term-line"> RECV                9092    65.5us   262.1us     3.01s</span>
+<span class="term-line"> SHUTDOWN              14   262.1us   676.0us   676.0us</span></code></pre>
+          </div>
+
+          <h3>Reading your own numbers</h3>
+          <p>This is the "X-ray" part. Each line says something true:</p>
+          <ul>
+            <li><strong><code>errors 163</code>, but nothing is broken.</strong> 162 of them are the TIMEOUT ticks, which complete with <code>-ETIME</code> because that's how a timer says "time's up". <code>errors</code> counts <code>res &lt; 0</code>, and <code>res &lt; 0</code> doesn't always mean failure. The one left over is a <em>real</em> negative result, and this frame can't tell you which op it came from. (See stretch goal 1.)</li>
+            <li><strong><code>TIMEOUT 265.31ms</code> in all three columns.</strong> 250 ms lands in bucket 28, whose upper bound is 268.4 ms. Every percentile clamps to the observed max, 265.31 ms: 250 ms of timer, plus the time the CQE waited while the loop was busy pumping 47 MiB. That includes the time spent rendering the <em>previous</em> frame. Your instrument shows up in its own measurements.</li>
+            <li><strong><code>ACCEPT p99 20.66s</code>, <code>RECV max 3.01s</code>.</strong> For network ops, latency is mostly <em>waiting for the other side</em>. An ACCEPT's latency is the gap between clients, and that RECV is curl sitting idle for 3 s before it gave up. In stage 05 a READ's latency measured the device. Here a RECV's latency measures the <em>peer</em>. It's the same instrument measuring a different physical quantity.</li>
+            <li><strong><code>SHUTDOWN 262.1us</code> vs <code>CLOSE 16.4us</code>.</strong> Both are tiny syscalls, so why is SHUTDOWN ~16× slower? <code>io_shutdown_prep</code> (<code>io_uring/net.c</code>) sets <code>REQ_F_FORCE_ASYNC</code>: SHUTDOWN is never attempted inline but handed to an <strong>io-wq worker thread</strong>, and you're seeing the cost of that thread hop and wake-up. CLOSE on a socket runs inline during <code>io_uring_enter</code>. The kernel's design is right there in your histogram.</li>
+            <li><strong><code>SEND 8.2us</code> p50 vs <code>RECV 65.5us</code> p50 during the bulk transfer.</strong> A SEND completes as soon as the bytes are copied into the socket's send buffer. A RECV waits for bytes to <em>arrive</em>.</li>
+            <li><strong><code>inflight 3 (max 4)</code>.</strong> That's the ACCEPT plus one op per pipe of the live session. The TIMEOUT that triggered this frame has just been reaped and isn't re-armed until after <code>on_tick</code> returns, so it isn't counted. Idle, the frame shows <code>inflight 1</code>: the ACCEPT and nothing else.</li>
+            <li><strong><code>SQ 0/256</code> while 9000+ ops flow.</strong> That's the note from the Concept section: without SQPOLL, the kernel drains the SQ inside every <code>io_uring_enter</code>.</li>
+          </ul>
+
+          <h3>You built X-Ray</h3>
+          <aside class="callout callout--insight">
+            <p class="callout__title">Project 1 complete 🎉</p>
+            <p>Take a moment. Nine stages ago you had an empty <code>main</code> and a vague idea that io_uring is "some rings". Since then you've built:</p>
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr><th>stage</th><th>you built</th><th>and learned</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>00</td><td>a juicy-main CLI with <code>std.Io.Writer</code></td><td>buffers + <code>flush()</code> are the same idea as SQ + <code>enter</code></td></tr>
+                  <tr><td>01</td><td><code>io_uring_setup</code> by hand</td><td><code>-errno</code> in a <code>usize</code>, feature bits, power-of-two sizing</td></tr>
+                  <tr><td>02</td><td>three <code>mmap</code>s and a pointer map</td><td>the shared-memory ABI, <code>SINGLE_MMAP</code>, the SQ index array</td></tr>
+                  <tr><td>03</td><td>the first NOP round trip</td><td>release/acquire, free-running <code>u32</code> heads and tails</td></tr>
+                  <tr><td>04</td><td>batching and overflow recovery</td><td>fewer syscalls per op, <code>NODROP</code> and the overflow backlog</td></tr>
+                  <tr><td>05</td><td>READ/WRITE and O_DIRECT</td><td>queue depth vs latency, the shape of NVMe queues</td></tr>
+                  <tr><td>06</td><td>an echo server as a state machine</td><td><code>user_data</code> encoding, the connection lifecycle</td></tr>
+                  <tr><td>07</td><td>a reverse proxy</td><td>half-close, backpressure, teardown with ops in flight</td></tr>
+                  <tr><td>08</td><td>a live ring visualizer</td><td>log histograms, syscall-free sampling, reading your numbers</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p>No <code>liburing</code>, no <code>std.os.linux.IoUring</code>, no event-loop library. Just the syscall numbers, the struct layouts, and your own code. Most people who use io_uring never look this far down. You can now read <code>io_uring/*.c</code> and recognise what's going on.</p>
+          </aside>
+
+          <h3>Next: Project 2, Gremlin</h3>
+          <aside class="callout callout--note">
+            <p class="callout__title">Up next · Project 2 🚀</p>
+            <p>Your proxy has one flaw that you've already met: it trusts everyone to finish. An upstream that accepts and then never answers holds a session forever. A client that sends half a request and goes quiet does the same. <code>teardown</code> wakes its ops with a socket-level <code>shutdown()</code> because, so far, you have no way to cancel <em>one request</em>.</p>
+            <p><strong>Gremlin</strong> turns your proxy into a <strong>chaos proxy</strong>: it injects latency, stalls, truncations and resets into traffic on purpose, so you can watch how clients behave when the network misbehaves. To build it you'll take the TIMEOUT op you just used much further:</p>
+            <ul>
+              <li><strong>Timeouts with teeth.</strong> <code>IORING_OP_TIMEOUT</code> with a completion <code>count</code>, absolute deadlines, and <code>TIMEOUT_REMOVE</code> to update or cancel them.</li>
+              <li><strong>Linked timeouts.</strong> <code>IOSQE_IO_LINK</code> + <code>IORING_OP_LINK_TIMEOUT</code>: "this RECV, but give up after 2 s", enforced by the kernel and attached to one specific request.</li>
+              <li><strong>Cancellation.</strong> <code>IORING_OP_ASYNC_CANCEL</code> by <code>user_data</code>, which replaces the <code>shutdown(SHUT_RDWR)</code> hammer in your teardown with a precise tool, along with the <code>-ECANCELED</code> / <code>-EALREADY</code> / <code>-ENOENT</code> cases it brings.</li>
+            </ul>
+            <p>And X-Ray comes along. Gremlin's chaos shows up live in the TUI you just wrote: TIMEOUT counts climbing, <code>-ECANCELED</code> piling into <code>errors</code>, RECV tails stretching out. See you there.</p>
+          </aside>
+        </section>
+
+        <section class="section section--stretch" id="stretch-goal">
+          <h2>Stretch goal</h2>
+          <ol>
+            <li><strong>Per-opcode error counts.</strong> Add <code>errors_by_op: [max_ops]u64</code> to <code>Stats</code> (you'll need the opcode from <code>pending</code> <em>before</em> you count) and an <code>err</code> column to the TUI. Then work out what that one non-TIMEOUT error in the frame above was. Bonus: don't count <code>-ETIME</code> on TIMEOUT as an error at all.</li>
+            <li><strong>Flicker-free redraw.</strong> Drop <code>tui.clear</code> from line 1 (keep <code>home</code>), print <code>tui.hide_cursor</code> once at startup and <code>tui.show_cursor</code> on exit. Because every line ends with <code>clear_eol</code>, the frame still redraws cleanly. Add <code>\x1b[J</code> (clear to end of screen) at the end to erase rows that vanished. (<code>renderFrame</code>'s test expects <code>home ++ clear</code>, so do this behind a flag.)</li>
+            <li><strong>Finer buckets.</strong> Implement an HdrHistogram-style variant: split each power-of-two bucket into 8 linear sub-buckets, indexed by the three bits just below the leading one. Compare p50 for the RECV row. How much memory does it cost per opcode?</li>
+            <li><strong>Cross-check against the kernel.</strong> While <code>xray proxy --xray</code> runs, read <code>/proc/$(pidof xray)/fdinfo/&lt;ring fd&gt;</code> in a loop and compare <code>SqHead</code>/<code>SqTail</code>/<code>CqHead</code>/<code>CqTail</code> with your <code>sample</code>. Then explain why <code>CachedSqHead</code> exists.</li>
+            <li><strong>No allocation in the observer.</strong> <code>pending.put</code> can allocate on the hot path. Call <code>ensureTotalCapacity(gpa, sq_entries + cq_entries)</code> when the observer is attached and switch to <code>putAssumeCapacity</code>. Is that bound actually safe? (Think about how many ops can be in flight with <code>NODROP</code>.)</li>
+          </ol>
+        </section>
+
+        <section class="section section--reading" id="further-reading">
+          <h2>Further reading</h2>
+          <ul class="reading-list">
+            <li><strong>Man pages</strong>
+              <ul>
+                <li><code>io_uring_enter(2)</code>: <code>IORING_OP_TIMEOUT</code> (timespec in <code>addr</code>, <code>off</code> as completion count, <code>IORING_TIMEOUT_ABS</code>, the <code>-ETIME</code> result), and <code>IORING_ENTER_EXT_ARG</code></li>
+                <li><code>io_uring_prep_timeout(3)</code>, <code>io_uring_prep_timeout_remove(3)</code>, <code>io_uring_prep_link_timeout(3)</code>, <code>io_uring_prep_cancel(3)</code>: a preview of Project 2</li>
+                <li><code>clock_gettime(2)</code> and <code>vdso(7)</code>: why your timestamps cost no syscall</li>
+                <li><code>proc(5)</code>: <code>/proc/[pid]/fdinfo/</code></li>
+                <li><code>console_codes(4)</code>: the ANSI/ECMA-48 sequences behind <code>tui.zig</code> (<code>CSI H</code>, <code>CSI 2J</code>, <code>CSI K</code>, SGR <code>CSI 0/1/2/3x m</code>, <code>CSI ?25l/h</code>)</li>
+              </ul>
+            </li>
+            <li><strong>Kernel source</strong>
+              <ul>
+                <li><code>io_uring/timeout.c</code>: <code>io_timeout_prep</code> / <code>__io_timeout_prep</code> (<code>len != 1</code> → <code>-EINVAL</code>, <code>get_timespec64</code> copy), <code>io_timeout_fn</code> (posts <code>-ETIME</code>), the <code>IORING_TIMEOUT_MULTISHOT</code> handling (6.4+)</li>
+                <li><code>io_uring/fdinfo.c</code>: <code>io_uring_show_fdinfo</code>, the kernel's own view of <code>SqHead</code>/<code>SqTail</code>/<code>CqHead</code>/<code>CqTail</code></li>
+                <li><code>io_uring/net.c</code>: <code>io_shutdown_prep</code> and <code>REQ_F_FORCE_ASYNC</code> (the SHUTDOWN row in your TUI)</li>
+                <li><code>io_uring/io-wq.c</code>: the worker pool that force-async requests run on</li>
+                <li><code>include/uapi/linux/io_uring.h</code>: <code>IORING_SQ_CQ_OVERFLOW</code>, <code>IORING_TIMEOUT_*</code></li>
+              </ul>
+            </li>
+            <li><strong>Zig standard library</strong> (<code>/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/</code>)
+              <ul>
+                <li><code>os/linux.zig</code>: <code>IORING_OP</code> (non-exhaustive, so <code>@enumFromInt</code> is safe), <code>kernel_timespec</code>, <code>IORING_TIMEOUT_*</code>, <code>clock_gettime</code> and its vDSO fast path</li>
+                <li><code>enums.zig</code>: <code>tagName</code>, the safe <code>@tagName</code> for non-exhaustive enums</li>
+                <li><code>hash_map.zig</code>: the unmanaged <code>put(allocator, …)</code>, <code>fetchRemove</code>, <code>ensureTotalCapacity</code>, <code>putAssumeCapacity</code></li>
+              </ul>
+            </li>
+            <li><strong>Background</strong>
+              <ul>
+                <li>Gil Tene, <em>How NOT to Measure Latency</em> (talk), on percentiles, coordinated omission, and why the mean lies</li>
+                <li>HdrHistogram, <a href="http://hdrhistogram.org/" target="_blank" rel="noopener">http://hdrhistogram.org/</a>: log buckets with linear sub-buckets</li>
+                <li>Brendan Gregg, <em>BPF Performance Tools</em>, ch. 2 and 9: log2 latency histograms (<code>biolatency</code>, bpftrace <code>hist()</code>) in practice</li>
+              </ul>
+            </li>
+            <li><strong>In this repo</strong>: <code>projects/01-xray/STAGES.md</code> (Stage 08 contract and the exact frame strings), <code>projects/01-xray/src/tui.zig</code> (<code>bar</code>, <code>fmtDuration</code>, <code>fmtBytes</code>), <code>projects/01-xray/src/main.zig</code> (<code>cmdProxy</code>, <code>onTick</code>, <code>TuiCtx</code>: how <code>--xray</code> wires <code>Stats</code>, <code>sample</code> and <code>renderFrame</code> together).</li>
+          </ul>
+        </section>
+
+      </article>
+
+      <nav class="stage-nav" aria-label="Stage navigation">
+        <a class="stage-nav__link stage-nav__link--prev" href="07-first-reverse-proxy.html">
+          <span class="stage-nav__dir">← Previous</span>
+          <span class="stage-nav__title">Stage 07 · The first reverse proxy</span>
+        </a>
+        <span class="stage-nav__link stage-nav__link--next stage-nav__link--disabled" aria-disabled="true">
+          <span class="stage-nav__dir">Next →</span>
+          <span class="stage-nav__title">Project 2 · Gremlin (coming soon)</span>
+        </span>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <p>Proxy Quest · <a href="../index.html">Course home</a></p>
+  </footer>
+</body>
+</html>
