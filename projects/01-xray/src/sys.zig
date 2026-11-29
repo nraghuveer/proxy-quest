@@ -50,8 +50,9 @@ pub const Error = error{
 /// (1..4095). Only the top 4095 values of usize encode errors: `-4096` cast to
 /// usize is a *valid* result (for example a high mmap address), not an error.
 pub fn errnoOf(rc: usize) u16 {
-    _ = rc;
-    @panic("TODO(stage 01): sys.errnoOf: decode -errno from a raw syscall return value");
+    const signed: isize = @bitCast(rc);
+    if (signed > -4096 and signed < 0) return @intCast(-signed);
+    return 0; // success
 }
 
 /// Stage 01. Turn a raw syscall return value into `Error!usize`.
@@ -59,8 +60,23 @@ pub fn errnoOf(rc: usize) u16 {
 /// Success values are returned unchanged. Errors are mapped as documented on
 /// `Error`.
 pub fn unwrap(rc: usize) Error!usize {
-    _ = rc;
-    @panic("TODO(stage 01): sys.unwrap: map a raw syscall return to Error!usize");
+    const e = errnoOf(rc);
+    if (e == 0) return rc;
+    // error, map to Error
+    return switch (@as(linux.E, @enumFromInt(e))) {
+        .INVAL => error.InvalidArgument,
+        .NOMEM => error.OutOfMemory,
+        .PERM, .ACCES => error.PermissionDenied,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NFILE => error.SystemFdQuotaExceeded,
+        .NOSYS, .OPNOTSUPP => error.NotSupported,
+        .BUSY => error.DeviceBusy,
+        .AGAIN => error.WouldBlock,
+        .INTR => error.Interrupted,
+        .BADF => error.BadFileDescriptor,
+        .FAULT => error.BadAddress,
+        else => error.Unexpected,
+    };
 }
 
 /// Stage 01. Call io_uring_setup(2).
@@ -69,20 +85,16 @@ pub fn unwrap(rc: usize) Error!usize {
 /// IORING_SETUP_CQSIZE); the kernel fills in `sq_entries`, `cq_entries`,
 /// `features`, `sq_off` and `cq_off`. Returns the ring fd.
 pub fn setup(entries: u32, params: *linux.io_uring_params) Error!fd_t {
-    _ = entries;
-    _ = params;
-    @panic("TODO(stage 01): sys.setup: call linux.io_uring_setup and unwrap the result");
+    const rc = linux.io_uring_setup(entries, params);
+    return @intCast(try unwrap(rc));
 }
 
 /// Stage 01 (used from stage 03 on). Call io_uring_enter(2) with no sigmask.
 ///
 /// Returns the number of SQEs the kernel consumed.
 pub fn enter(fd: fd_t, to_submit: u32, min_complete: u32, flags: u32) Error!u32 {
-    _ = fd;
-    _ = to_submit;
-    _ = min_complete;
-    _ = flags;
-    @panic("TODO(stage 01): sys.enter: call linux.io_uring_enter and unwrap the result");
+    const rc = try unwrap(linux.io_uring_enter(fd, to_submit, min_complete, flags, null));
+    return @intCast(rc);
 }
 
 /// Stage 02. mmap `len` bytes of `fd` at `offset` with PROT_READ|PROT_WRITE,

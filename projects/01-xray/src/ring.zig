@@ -59,9 +59,26 @@ pub const feature_names = [_]struct { bit: u32, name: []const u8 }{
 /// bits are set at all, the second line is `features: (none)\n`.
 /// Do not flush: the caller owns the writer.
 pub fn writeParams(w: *Io.Writer, p: *const Params) Io.Writer.Error!void {
-    _ = w;
-    _ = p;
-    @panic("TODO(stage 01): ring.writeParams: print sq/cq entries, flags and feature names");
+    try w.print("io_uring: sq_entries={d} cq_entries={d} flags=0x{x}\n", .{
+        p.sq_entries,
+        p.cq_entries,
+        p.flags,
+    });
+
+    if (p.features == 0) {
+        try w.writeAll("features: (none)\n");
+        return;
+    }
+
+    try w.writeAll("features:");
+    var known: u32 = 0;
+    for (feature_names) |f| {
+        known |= f.bit;
+        if (p.features & f.bit != 0) try w.print(" {s}", .{f.name});
+    }
+    const unknown = p.features & ~known;
+    if (unknown != 0) try w.print(" +0x{x}", .{unknown});
+    try w.writeAll("\n");
 }
 
 /// Stage 02. Bytes to map for the SQ ring: everything up to the end of the
