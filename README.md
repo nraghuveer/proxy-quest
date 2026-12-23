@@ -12,7 +12,9 @@ stage by stage, with checkpoint tests at every step.
 | 4 | Hoarder | O_DIRECT NVMe cache, registered buffers, fixed files, SEND_ZC, IOPOLL |
 | 5 | No-FS CDN | Raw NVMe via URING_CMD passthrough |
 
-See [CURRICULUM.md](CURRICULUM.md) for the full plan.
+See [CURRICULUM.md](CURRICULUM.md) for the full plan, [docs/ROADMAP.md](docs/ROADMAP.md)
+for projects 2–5, and [docs/CONTEXT.md](docs/CONTEXT.md) for the design decisions
+and where things stand.
 
 ## Lessons
 
