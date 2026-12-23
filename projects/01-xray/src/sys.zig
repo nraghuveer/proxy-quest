@@ -101,16 +101,15 @@ pub fn enter(fd: fd_t, to_submit: u32, min_complete: u32, flags: u32) Error!u32 
 /// MAP_SHARED|MAP_POPULATE. Used to map the SQ ring, CQ ring and SQE array
 /// (`offset` is one of IORING_OFF_SQ_RING / IORING_OFF_CQ_RING / IORING_OFF_SQES).
 pub fn mmapShared(fd: fd_t, len: usize, offset: u64) Error!Region {
-    _ = fd;
-    _ = len;
-    _ = offset;
-    @panic("TODO(stage 02): sys.mmapShared: mmap(PROT_READ|PROT_WRITE, MAP_SHARED|MAP_POPULATE) the ring fd");
+    const rc = linux.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .POPULATE = true }, fd, @intCast(offset));
+    const addr = try unwrap(rc);
+    const ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(addr);
+    return ptr[0..len];
 }
 
 /// Stage 02. Unmap a region returned by `mmapShared`.
 pub fn munmap(region: Region) void {
-    _ = region;
-    @panic("TODO(stage 02): sys.munmap: unmap a region");
+    linux.munmap(region.ptr, region.len);
 }
 
 // ---------------------------------------------------------------------------
