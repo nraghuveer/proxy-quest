@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Ring index: counter &amp; mask</title>
+<style>
+  :root {
+    --clay: #D97757;
+    --fg: var(--foreground, #141413);
+    --mut: var(--muted-foreground, #6F6E67);
+    --bd: var(--border, #E8E6DC);
+    --card-bg: var(--card, #F0EEE6);
+    --codebg: var(--code-background, #F5F3EC);
+    --good: var(--success, #3F7A4E);
+    --bad: var(--destructive, #B5452B);
+    --mono: var(--font-mono, "JetBrains Mono", "SF Mono", Menlo, monospace);
+    --sans: var(--font-sans, system-ui, -apple-system, sans-serif);
+    --r: var(--radius, 10px);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-t3]) { --fg: var(--foreground, #FAF9F5); --mut: var(--muted-foreground, #9A988F);
+      --bd: var(--border, #35342F); --card-bg: var(--card, #262624); --codebg: var(--code-background, #181715); }
+  }
+  html, body { margin: 0; color: var(--fg); font-family: var(--sans); }
+  .wrap { max-width: 760px; }
+  h2 { font-size: 1.05rem; margin: 1.6rem 0 .4rem; font-weight: 600; }
+  h2:first-child { margin-top: .2rem; }
+  p { margin: .35rem 0 .8rem; line-height: 1.55; color: var(--fg); }
+  .mut { color: var(--mut); }
+  code { font-family: var(--mono); font-size: .9em; background: var(--codebg); padding: .05em .3em; border-radius: 4px; }
+  .panel { background: var(--card-bg); border: 1px solid var(--bd); border-radius: var(--r); padding: 16px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
+  button, select { font: inherit; font-size: .85rem; color: var(--fg); background: transparent;
+    border: 1px solid var(--bd); border-radius: 8px; padding: 5px 11px; cursor: pointer; }
+  button:hover { border-color: var(--clay); color: var(--clay); }
+  button.primary { background: var(--clay); border-color: var(--clay); color: #fff; }
+  button.primary:hover { color: #fff; filter: brightness(1.05); }
+  .spacer { flex: 1; }
+
+  /* bit rows */
+  .bits { font-family: var(--mono); font-size: 12px; overflow-x: auto; }
+  .row { display: grid; grid-template-columns: 64px max-content 1fr; align-items: center; gap: 8px; margin: 4px 0; }
+  .row .lbl { color: var(--mut); text-align: right; }
+  .row .val { color: var(--mut); white-space: nowrap; }
+  .cells { display: flex; gap: 1px; }
+  .cell { width: 12px; height: 20px; display: grid; place-items: center; border-radius: 3px;
+    background: var(--codebg); color: var(--mut); transition: background .25s, color .25s, transform .25s; }
+  .cell.gap { margin-left: 4px; }
+  .cell.one { color: var(--fg); font-weight: 600; }
+  .cell.low { outline: 1.5px solid color-mix(in srgb, var(--clay) 55%, transparent); outline-offset: -1.5px; }
+  .cell.hot { background: var(--clay); color: #fff; }
+  .cell.flip { transform: translateY(-3px); }
+  .cell.dead { opacity: .3; }
+  .rule { height: 1px; background: var(--fg); opacity: .35; margin: 2px 0 2px 72px; width: 449px; max-width: calc(100% - 72px); }
+
+  .split { display: grid; grid-template-columns: 220px 1fr; gap: 18px; align-items: center; margin-top: 12px; }
+  @media (max-width: 560px) { .split { grid-template-columns: 1fr; } .row { grid-template-columns: 60px 1fr; } .row .val { display: none; } .rule { margin-left: 68px; width: calc(100% - 68px); } }
+  .facts { font-family: var(--mono); font-size: 13px; line-height: 1.9; }
+  .facts b { color: var(--clay); }
+  .facts .k { color: var(--mut); display: inline-block; min-width: 150px; }
+
+  svg text { font-family: var(--mono); }
+  .slot { fill: var(--codebg); stroke: var(--bd); stroke-width: 1.5; transition: fill .25s; }
+  .slot.on { fill: var(--clay); stroke: var(--clay); }
+  .slot.trail { fill: color-mix(in srgb, var(--clay) 25%, transparent); }
+  .slot.skip { stroke: var(--bad); stroke-dasharray: 3 3; stroke-width: 2; }
+  .slabel { fill: var(--mut); font-size: 11px; }
+  .slabel.on { fill: #fff; font-weight: 700; }
+
+  /* division strip */
+  .divbox { font-family: var(--mono); font-size: 13px; }
+  .shift { display: flex; align-items: center; gap: 1px; margin: 8px 0 0; flex-wrap: nowrap; height: 58px; align-items: flex-start; padding-top: 4px; }
+  .fall { transition: transform .6s ease, opacity .6s; }
+  .divfacts { margin-top: 8px; line-height: 1.8; }
+
+  /* wrap compare */
+  .cmp { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 560px) { .cmp { grid-template-columns: 1fr; } }
+  .cmp .panel { padding: 12px; }
+  .cmp h3 { margin: 0 0 4px; font-size: .9rem; }
+  .seq { display: flex; flex-wrap: wrap; gap: 4px; font-family: var(--mono); font-size: 12px; min-height: 26px; margin-top: 6px; }
+  .chip { padding: 2px 7px; border-radius: 6px; background: var(--codebg); border: 1px solid var(--bd); }
+  .chip.post { border-color: var(--clay); }
+  .chip.badjump { background: var(--bad); color: #fff; border-color: var(--bad); }
+  .bar { width: 2px; background: var(--clay); margin: 0 3px; border-radius: 1px; }
+  .verdict { font-size: .85rem; margin-top: 8px; min-height: 1.3em; }
+  .verdict.ok { color: var(--good); }
+  .verdict.no { color: var(--bad); }
+  .ctr { font-family: var(--mono); font-size: 12px; color: var(--mut); }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h2>1 · The counter only goes up. The mask picks the slot.</h2>
+<p>With <code>entries = 8</code>, <code>mask = 8 − 1 = 7 = 0b111</code>. ANDing with the mask keeps the low 3 bits and zeroes the rest. Those 3 bits are the slot number. Press play and watch the low bits count 0…7 and start again while the high bits keep climbing.</p>
+
+<div class="panel">
+  <div class="controls">
+    <button class="primary" id="play">▶ Play</button>
+    <button id="step">+1</button>
+    <button id="nearwrap">Jump to 2³² − 6</button>
+    <button id="reset">Reset</button>
+    <span class="spacer"></span>
+    <label class="mut" style="font-size:.85rem">entries
+      <select id="entries"><option>4</option><option selected>8</option><option>16</option><option>32</option></select>
+    </label>
+  </div>
+
+  <div class="bits">
+    <div class="row"><span class="lbl">counter</span><div class="cells" id="rC"></div><span class="val" id="vC"></span></div>
+    <div class="row"><span class="lbl">&amp; mask</span><div class="cells" id="rM"></div><span class="val" id="vM"></span></div>
+    <div class="rule"></div>
+    <div class="row"><span class="lbl">= slot</span><div class="cells" id="rS"></div><span class="val" id="vS"></span></div>
+  </div>
+
+  <div class="split">
+    <svg id="ring" viewBox="0 0 220 220" width="220" height="220" aria-label="ring of slots"></svg>
+    <div class="facts" id="facts"></div>
+  </div>
+</div>
+
+<h2>2 · Why the AND gives the same answer as <code>%</code></h2>
+<p>In binary, dividing by 8 means shifting right by 3. The 3 bits that fall off the end are the remainder, and the bits that stay are the quotient. <code>counter % 8</code> is "the bits that fall off", and <code>counter &amp; 7</code> reads those same bits without shifting anything. That only works when <code>entries</code> is a power of two, because only then does the remainder occupy whole bits.</p>
+
+<div class="panel divbox">
+  <div class="controls">
+    <button class="primary" id="divgo">▶ Divide by 8 (shift right 3)</button>
+    <button id="divnew">New number</button>
+  </div>
+  <div class="shift" id="shift"></div>
+  <div class="divfacts" id="divfacts"></div>
+</div>
+
+<p class="mut" style="font-size:.88rem">Why it matters in your ring: <code>entries</code> comes from <code>io_uring_params</code> at runtime, so the compiler can't turn <code>% entries</code> into an AND for you. It would emit a real divide instruction, which takes several cycles, on every SQE and CQE. <code>&amp; mask</code> is one single-cycle instruction.</p>
+
+<h2>3 · Crossing the 2³² wrap</h2>
+<p>A <code>u32</code> counter goes from 4294967295 back to 0. With a power of two, the slot just continues 7 → 0, because 2³² is an exact multiple of 8 and the wrap lands on a lap boundary. With 6 entries (a hypothetical; the kernel won't allow it) the wrap lands in the middle of a lap, so the slot jumps backwards.</p>
+
+<div class="controls">
+  <button class="primary" id="wplay">▶ Run across the wrap</button>
+  <button id="wreset">Reset</button>
+  <span class="ctr" id="wctr"></span>
+</div>
+<div class="cmp">
+  <div class="panel">
+    <h3>entries = 8 · <span class="mut">counter &amp; 7</span></h3>
+    <svg id="ring8" viewBox="0 0 220 220" width="160" height="160"></svg>
+    <div class="seq" id="seq8"></div>
+    <div class="verdict" id="ver8"></div>
+  </div>
+  <div class="panel">
+    <h3>entries = 6 · <span class="mut">counter % 6</span></h3>
+    <svg id="ring6" viewBox="0 0 220 220" width="160" height="160"></svg>
+    <div class="seq" id="seq6"></div>
+    <div class="verdict" id="ver6"></div>
+  </div>
+</div>
+<p class="mut" style="font-size:.88rem">Bonus: <code>tail -% head</code> (how many entries are in flight) is also correct across the wrap, for any size, because subtraction mod 2³² undoes the wrap. Only the slot mapping needs the power of two.</p>
+
+</div>
+<script>
+(function(){
+  const U32 = 4294967296;
+  const $ = id => document.getElementById(id);
+
+  /* ---------- ring svg ---------- */
+  function drawRing(svg, n, cur, opts={}) {
+    const cx=110, cy=110, R=80, r = n>16 ? 9 : 15;
+    let s = `<circle cx="${cx}" cy="${cy}" r="${R}" fill="none" stroke="var(--bd)" stroke-width="1"/>`;
+    for (let i=0;i<n;i++){
+      const a = -Math.PI/2 + 2*Math.PI*i/n;
+      const x = cx+R*Math.cos(a), y = cy+R*Math.sin(a);
+      let cls = 'slot';
+      if (i===cur) cls+=' on'; else if (opts.trail && opts.trail.includes(i)) cls+=' trail';
+      if (opts.skip && opts.skip.includes(i)) cls+=' skip';
+      s += `<circle class="${cls}" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r}"/>`;
+      if (n<=16) s += `<text class="slabel${i===cur?' on':''}" x="${x.toFixed(1)}" y="${(y+4).toFixed(1)}" text-anchor="middle">${i}</text>`;
+    }
+    if (cur!=null) s += `<text x="${cx}" y="${cy-4}" text-anchor="middle" fill="var(--mut)" font-size="11">slot</text><text x="${cx}" y="${cy+18}" text-anchor="middle" fill="var(--clay)" font-size="22" font-weight="700">${cur}</text>`;
+    svg.innerHTML = s;
+  }
+
+  /* ---------- section 1 ---------- */
+  let ctr = 0, entries = 8, timer = null, prevBits = 0;
+  const bitsOf = v => { const b=[]; for(let i=31;i>=0;i--) b.push((v>>>i)&1); return b; };
+  function renderCells(el, v, k, mode, changed) {
+    const b = bitsOf(v); let h='';
+    b.forEach((bit,idx)=>{
+      const pos = 31-idx, low = pos<k;
+      let c='cell'; if (idx>0 && idx%4===0) c+=' gap';
+      if (bit) c+=' one'; if (low) c+=' low';
+      if (mode==='slot' && low && bit) c+=' hot';
+      if (mode==='slot' && !low) c+=' dead';
+      if (mode==='mask' && low) c+=' hot';
+      if (changed && ((changed>>>pos)&1)) c+=' flip';
+      h+=`<span class="${c}">${bit}</span>`;
+    });
+    el.innerHTML = h;
+  }
+  const hex = v => '0x'+(v>>>0).toString(16).toUpperCase().padStart(8,'0');
+  function render1(){
+    const k = Math.log2(entries), mask = entries-1, slot = (ctr & mask)>>>0;
+    const changed = (ctr ^ prevBits)>>>0; prevBits = ctr;
+    renderCells($('rC'), ctr, k, 'ctr', changed);
+    renderCells($('rM'), mask, k, 'mask');
+    renderCells($('rS'), slot, k, 'slot');
+    $('vC').textContent = ctr.toLocaleString('en-US');
+    $('vM').textContent = `${mask}`;
+    $('vS').textContent = slot;
+    drawRing($('ring'), entries, slot);
+    $('facts').innerHTML =
+      `<div><span class="k">counter</span>${ctr.toLocaleString('en-US')}</div>`+
+      `<div><span class="k">counter &amp; ${mask}</span><b>${slot}</b></div>`+
+      `<div><span class="k">counter % ${entries}</span><b>${ctr % entries}</b> <span class="mut">(same)</span></div>`+
+      `<div><span class="k">laps = counter / ${entries}</span>${Math.floor(ctr/entries).toLocaleString('en-US')}</div>`;
+  }
+  function tick(){ ctr = (ctr+1)>>>0; render1(); }
+  function stop(){ clearInterval(timer); timer=null; $('play').textContent='▶ Play'; }
+  $('play').onclick = ()=>{ if(timer){stop();return;} timer=setInterval(tick,550); $('play').textContent='❚❚ Pause'; };
+  $('step').onclick = ()=>{ stop(); tick(); };
+  $('nearwrap').onclick = ()=>{ ctr = U32-6; prevBits=ctr; render1(); };
+  $('reset').onclick = ()=>{ stop(); ctr=0; prevBits=0; render1(); };
+  $('entries').onchange = e=>{ entries=+e.target.value; render1(); };
+  render1();
+
+  /* ---------- section 2: division as shift ---------- */
+  let dnum = 203;
+  function renderDiv(shifted){
+    const b = dnum.toString(2).padStart(8,'0').split('');
+    let h = '<span class="mut" style="min-width:56px">'+dnum+' =</span>';
+    b.forEach((bit,i)=>{
+      const low = i>=5;
+      const style = shifted ? (low ? 'transform:translate(60px,30px)' : 'transform:translateX(39px)') : '';
+      h += `<span class="cell fall ${bit==='1'?'one':''} ${low?'low hot':''}" style="${style}">${bit}</span>`;
+    });
+    $('shift').innerHTML = h;
+    const q = dnum>>>3, r = dnum&7;
+    $('divfacts').innerHTML = shifted
+      ? `quotient  = ${dnum} &gt;&gt; 3 = <b>${q}</b> <span class="mut">(laps around the ring)</span><br>`+
+        `remainder = the 3 bits that fell off = 0b${r.toString(2).padStart(3,'0')} = <b style="color:var(--clay)">${r}</b><br>`+
+        `${dnum} &amp; 7 = <b style="color:var(--clay)">${r}</b> &nbsp;·&nbsp; ${dnum} % 8 = <b style="color:var(--clay)">${r}</b> &nbsp;<span class="mut">✓ same bits, no divide</span>`
+      : `<span class="mut">The low 3 bits (outlined) are what <code>% 8</code> and <code>&amp; 7</code> both return.</span><br>&nbsp;<br>&nbsp;`;
+  }
+  $('divgo').onclick = ()=>{ renderDiv(false); requestAnimationFrame(()=>requestAnimationFrame(()=>renderDiv(true))); };
+  $('divnew').onclick = ()=>{ dnum = 8+Math.floor(Math.random()*248); renderDiv(false); };
+  renderDiv(false);
+
+  /* ---------- section 3: wrap ---------- */
+  const START = U32-6, STEPS = 9;
+  let wi = 0, wtimer = null;
+  function slotAt(n, i){ const c = (START+i) % U32; return n===8 ? (c & 7) : (c % 6); }
+  function renderWrap(){
+    const c = (START+wi) % U32;
+    $('wctr').textContent = `counter = ${c.toLocaleString('en-US')}${c<10 && wi>=6 ? '  (wrapped!)' : ''}`;
+    [8,6].forEach(n=>{
+      let h=''; const trail=[];
+      let bad = false, skipped=[];
+      for(let i=0;i<=wi;i++){
+        if(i===6) h+='<span class="bar" title="2^32 wrap"></span>';
+        const s = slotAt(n,i);
+        let cls='chip'; if(i>=6) cls+=' post';
+        if(i>0){ const prev=slotAt(n,i-1); if(s !== (prev+1)%n){ cls+=' badjump'; bad=true;
+          for(let x=(prev+1)%n; x!==s; x=(x+1)%n) skipped.push(x); } }
+        h+=`<span class="${cls}">${s}</span>`;
+        if(i<wi) trail.push(s);
+      }
+      $('seq'+n).innerHTML = h;
+      drawRing($('ring'+n), n, slotAt(n,wi), {trail: trail.slice(-3), skip: skipped});
+      const v = $('ver'+n);
+      if (wi < 6) { v.className='verdict mut'; v.textContent='before the wrap…'; }
+      else if (n===8) { v.className='verdict ok'; v.textContent='✓ 7 → 0: the wrap is invisible.'; }
+      else if (bad) { v.className='verdict no'; v.textContent=`✗ 3 → 0: slots ${skipped.join(', ')} skipped. 2³² % 6 = 4, so the wrap lands mid-lap.`; }
+      else { v.className='verdict mut'; v.textContent='…'; }
+    });
+  }
+  function wstop(){ clearInterval(wtimer); wtimer=null; $('wplay').textContent='▶ Run across the wrap'; }
+  $('wplay').onclick = ()=>{
+    if(wtimer){wstop();return;}
+    if(wi>=STEPS-1) wi=0;
+    $('wplay').textContent='❚❚ Pause';
+    wtimer=setInterval(()=>{ if(wi>=STEPS-1){wstop();return;} wi++; renderWrap(); },700);
+  };
+  $('wreset').onclick = ()=>{ wstop(); wi=0; renderWrap(); };
+  renderWrap();
+})();
+</script>
+</body>
+</html>
